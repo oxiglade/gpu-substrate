@@ -1,0 +1,11 @@
+[package]
+name = "gpu-substrate"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/oxiglade/gpu-substrate"
+description = "Shared GPU buffers and compute dispatch for Metal and browser WebGPU"
+publish = false
+
+[dependencies]
+wgpu = { version = "29", default-features = false, features = ["std", "wgsl", "webgpu", "metal"] }
