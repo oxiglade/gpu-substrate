@@ -1,0 +1,76 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGPU rebind test</title>
+<pre id="result">Running</pre>
+<script type="module">
+import init, {prepare} from './webgpu.js';
+
+async function test() {
+    await init();
+    const adapter = await navigator.gpu.requestAdapter();
+    const d = await adapter.requestDevice();
+    const group = d.createBindGroupLayout({entries: ['read-only-storage', 'storage', 'uniform'].map((type, binding) => ({
+        binding, visibility: GPUShaderStage.COMPUTE, buffer: {type, hasDynamicOffset: binding < 2}
+    }))});
+    const layout = d.createPipelineLayout({bindGroupLayouts: [group]});
+    const module = d.createShaderModule({code: `
+        @group(0) @binding(0) var<storage, read> x: array<f32>;
+        @group(0) @binding(1) var<storage, read_write> y: array<f32>;
+        @group(0) @binding(2) var<uniform> n: u32;
+        @compute @workgroup_size(128) fn add(@builtin(global_invocation_id) id: vec3u) {
+            let i = id.x; if i < n { y[i] = x[i] + x[i % 129u]; }
+        }
+        @compute @workgroup_size(128) fn consume(@builtin(global_invocation_id) id: vec3u) {
+            let i = id.x; if i < n { y[i] = 2.0 * x[i]; }
+        }`});
+    const desc = entryPoint => ({layout, compute: {module, entryPoint}});
+    const kernels = await prepare(d, desc('add'), desc('consume'));
+    const U = GPUBufferUsage;
+    const scalar = d.createBuffer({size: 4, usage: U.UNIFORM | U.COPY_DST});
+    const read = d.createBuffer({size: 5120, usage: U.MAP_READ | U.COPY_DST});
+    function upload(data) {
+        const b = d.createBuffer({size: 2560, usage: U.STORAGE | U.COPY_SRC | U.COPY_DST});
+        d.queue.writeBuffer(b, 0, data);
+        return b;
+    }
+    const banks = [0,1].map(bank => {
+        const x = Float32Array.from({length: 640}, (_,i) => i + bank * 1000 - 200);
+        const expected = new Float32Array(1280).fill(-9999);
+        const guard = expected.subarray(0,640);
+        return {x, expected, args: kernels.bank(upload(x),upload(guard),upload(guard),scalar)};
+    });
+    const live = new Uint32Array(1);
+    for (const [bank,start,n] of [[0,64,129],[1,128,387],[1,64,129]]) {
+        const {x, expected, args} = banks[bank];
+        live[0] = n;
+        d.queue.writeBuffer(scalar, 0, live);
+        await kernels.run(args, d.createCommandEncoder(), read, start*4, n);
+        for (let i=0; i<n; i++) {
+            expected[start+i] = x[start+i] + x[start+i%129];
+            expected[640+start+i] = expected[start+i]*2;
+        }
+        await read.mapAsync(GPUMapMode.READ);
+        const want = new Uint32Array(expected.buffer);
+        const bad = new Uint32Array(read.getMappedRange()).findIndex((v,i) => v !== want[i]);
+        read.unmap();
+        if (bad !== -1) throw Error(`n=${n}, wrong word ${bad}`);
+    }
+    try {
+        await kernels.run(banks[0].args, d.createCommandEncoder(), read, 1, 129);
+        throw Error('misaligned dynamic offset accepted');
+    } catch (e) {
+        if (!(e instanceof GPUValidationError)) throw e;
+    }
+    const encoder = d.createCommandEncoder();
+    d.destroy();
+    const reason = await d.lost;
+    try {
+        await kernels.run(banks[0].args, encoder, read, 256, 129);
+        throw Error('lost device accepted');
+    } catch (e) {
+        if (e !== reason) throw e;
+    }
+    return `PASS ${adapter.info.architecture}: 3840 words, misaligned offset rejected, device loss reported`;
+}
+test().then(text => result.textContent = text, e => result.textContent = `FAIL ${e.message ?? e}`);
+</script>

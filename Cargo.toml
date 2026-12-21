@@ -4,8 +4,40 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/oxiglade/gpu-substrate"
-description = "Shared GPU buffers and compute dispatch for Metal and browser WebGPU"
+description = "Native GPU buffers and compute dispatch"
 publish = false
 
+[features]
+default = []
+wgpu = ["dep:wgpu"]
+metal = ["dep:objc2", "dep:objc2-metal", "dep:objc2-foundation"]
+cuda = ["dep:cudarc"]
+vulkan = ["dep:ash"]
+webgpu = ["dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
+
 [dependencies]
-wgpu = { version = "29", default-features = false, features = ["std", "wgsl", "webgpu", "metal"] }
+wgpu = { version = "29", optional = true, default-features = false, features = ["std", "wgsl", "webgpu", "metal"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ash = { version = "0.38", optional = true }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-12060", "dynamic-loading"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-metal = { version = "0.3", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
+    "GpuBindGroup", "GpuBindGroupDescriptor", "GpuBindGroupEntry", "GpuBindGroupLayout",
+    "GpuBuffer", "GpuBufferBinding", "GpuBufferDescriptor", "GpuCommandBuffer", "GpuCommandEncoder",
+    "GpuComputePassEncoder", "GpuComputePipeline", "GpuComputePipelineDescriptor",
+    "GpuDevice", "GpuDeviceLostInfo", "GpuError", "GpuErrorFilter", "GpuQueue",
+] }
+
+[[example]]
+name = "webgpu"
+crate-type = ["cdylib"]
+required-features = ["webgpu"]

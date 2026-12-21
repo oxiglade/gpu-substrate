@@ -1,7 +1,36 @@
 # gpu-substrate
 
-`gpu-substrate` lets compute and graphics use the same GPU buffers. It currently uses wgpu for Metal and browser WebGPU. It has no dependency on Tensil or OxyRHI.
+`gpu-substrate` lets compute and graphics use the same GPU buffers. It has no default dependencies. Enable the backend you use. Each consumer pins its own Git revision and decides what to allocate, launch, copy, retry and wait for.
 
-Use `Gpu::request` for a headless device, or pass an existing device and its queue to `Gpu`. `Gpu::prepare` binds buffers in order to group 0 of a WGSL compute shader. `Dispatch::encode` records the compute pass on the caller's command encoder. The caller can bind the output in a render pass before submitting the encoder.
+| Feature | Prepare once | Bind and submit |
+| --- | --- | --- |
+| `metal` | MSL, entry point and `MTLCompileOptions` | Pass buffers and inline bytes in slot order on an existing compute encoder. `dispatch` takes exact thread and group sizes. `submit` ends that encoder and commits its command. |
+| `cuda` | PTX and entry point on a `CudaContext` | `launch` submits immediately to the supplied stream with explicit grid, block and shared memory sizes. Pass device ranges and scalar bytes in parameter order. |
+| `vulkan` | Native compute descriptor, layout and optional cache | Reserve a separate set 0 per outstanding dispatch. `dispatch` updates consecutive storage bindings and pushes bytes at offset zero. `submit` ends the command buffer and submits it with your fence. |
+| `webgpu` | Browser compute descriptor, then one immutable group per buffer combination | Select a group and dynamic offsets on an open pass. Use a reserved uniform slot for scalars. `Device::submit` records synchronously and returns a completion future. |
+| `wgpu` | `Gpu::prepare` binds WGSL and a fixed group | The original `Gpu`, `Dispatch` and `wgpu` exports remain available with this feature. `encode` opens its own pass. |
 
-Pin a tested Git revision in each consumer. This lets one project try a new dispatch path while another stays on its current revision. Keep tensor operators and render pipelines in the consumers.
+`Buffer::view(offset, size, alignment)` checks a nonempty byte range against capacity and checks the starting offset. Supply the alignment required by the device and shader. Metal and CUDA pass addresses, so the kernel must respect the declared extent. The caller owns alias checks, barriers and synchronization with other queues. An unsafe import requires the true device, extent and backing lifetime. Never free, remap or overwrite an imported allocation while the GPU uses it.
+
+On Metal, CUDA and Vulkan, put all dependent work in one `scope`, including native consumers. Nothing submits on scope exit. Leaving the scope waits for outstanding submissions, even after an early error or panic, before releasing the Rust borrows. CUDA also allows an explicit `wait` inside the scope. Metal's `shared()` takes an exclusive borrow of shared storage and never stages it. Raw commands outside these bindings remain the caller's responsibility. In the browser, await completion before reusing storage. WebGPU retains submitted resources and reports validation, memory, internal and device loss errors through the future.
+
+## Run the handoff checks
+
+The tests compare both buffers bit for bit after the consumer, including guards and the inactive tail. They use independent FP32 kernels, width 129 and 1, 3, then 1 rows. They do not run Tensil or oxyrhi.
+
+```sh
+cargo test
+cargo test --release --features metal --test metal -- --ignored
+cargo test --release --features cuda --test cuda rebind -- --ignored
+cargo test --features vulkan --test vulkan -- --ignored
+```
+
+Metal needs an Apple GPU and macOS 15 or later for the math options in the test. CUDA uses NVRTC 12.6 and a compute 6.1 target. To compile separately, run the CUDA command with `offline_ptx` instead of `rebind`, then set `REBIND_PTX` to the absolute path of `target/rebind.ptx` on the GPU host. Vulkan needs `glslangValidator` and a host-coherent memory type.
+
+For browser WebGPU, install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen` CLI matching `Cargo.lock`. Serve `target/browser` on a secure origin or localhost and open `rebind.html`.
+
+```sh
+RUSTFLAGS='--cfg=web_sys_unstable_apis' cargo build --target wasm32-unknown-unknown --features webgpu --example webgpu
+wasm-bindgen --target web --out-dir target/browser target/wasm32-unknown-unknown/debug/examples/webgpu.wasm
+cp examples/rebind.html target/browser/
+```

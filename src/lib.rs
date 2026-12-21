@@ -1,86 +1,75 @@
-pub use wgpu;
-use wgpu::util::DeviceExt;
+#[cfg(feature = "wgpu")]
+mod portable;
+#[cfg(feature = "wgpu")]
+pub use portable::*;
 
-pub struct Gpu {
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
+#[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+pub mod cuda;
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub mod metal;
+#[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
+pub mod vulkan;
+#[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
+pub mod webgpu;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidRange;
+
+#[derive(Debug, Clone, Copy)]
+pub struct View<'a, B> {
+    buffer: &'a B,
+    offset: u64,
+    size: u64,
 }
 
-impl Gpu {
-    pub async fn request() -> Result<Self, String> {
-        let adapter = wgpu::Instance::default()
-            .request_adapter(&Default::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        let (device, queue) = adapter
-            .request_device(&Default::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(Self { device, queue })
-    }
-
-    pub fn upload(&self, bytes: &[u8]) -> wgpu::Buffer {
-        self.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            })
-    }
-
-    pub fn storage(&self, size: u64) -> wgpu::Buffer {
-        self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
+impl<'a, B> View<'a, B> {
+    #[cfg(any(
+        test,
+        all(any(feature = "cuda", feature = "vulkan"), not(target_arch = "wasm32")),
+        all(feature = "webgpu", target_arch = "wasm32"),
+        all(feature = "metal", target_vendor = "apple")
+    ))]
+    fn new(
+        buffer: &'a B,
+        capacity: u64,
+        offset: u64,
+        size: u64,
+        alignment: u64,
+    ) -> Result<Self, InvalidRange> {
+        if size == 0
+            || alignment == 0
+            || !offset.is_multiple_of(alignment)
+            || offset.checked_add(size).is_none_or(|end| end > capacity)
+        {
+            return Err(InvalidRange);
+        }
+        Ok(Self {
+            buffer,
+            offset,
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
         })
     }
 
-    pub fn prepare(&self, source: &str, buffers: &[wgpu::BufferBinding<'_>]) -> Dispatch {
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: None,
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: None,
-                module: &module,
-                entry_point: None,
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let entries: Vec<_> = buffers
-            .iter()
-            .enumerate()
-            .map(|(i, b)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: wgpu::BindingResource::Buffer(b.clone()),
-            })
-            .collect();
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        Dispatch { pipeline, group }
+    pub fn buffer(&self) -> &'a B {
+        self.buffer
+    }
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+    pub fn size(&self) -> u64 {
+        self.size
     }
 }
 
-pub struct Dispatch {
-    pipeline: wgpu::ComputePipeline,
-    group: wgpu::BindGroup,
-}
-
-impl Dispatch {
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, [x, y, z]: [u32; 3]) {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.group, &[]);
-        pass.dispatch_workgroups(x, y, z);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn byte_ranges() {
+        assert!(View::new(&(), 12, 4, 8, 4).is_ok());
+        for (offset, size, align) in [(0, 0, 4), (1, 4, 4), (4, 9, 4), (4, u64::MAX, 4), (0, 1, 0)]
+        {
+            assert!(View::new(&(), 12, offset, size, align).is_err());
+        }
     }
 }
