@@ -3,11 +3,35 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
 use std::ptr::NonNull;
+use std::time::Duration;
 
 pub type Device = ProtocolObject<dyn MTLDevice>;
 pub type Encoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
 pub type Command = ProtocolObject<dyn MTLCommandBuffer>;
 pub type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub registry_id: u64,
+}
+
+pub fn device_info(device: &Device) -> DeviceInfo {
+    DeviceInfo {
+        name: device.name().to_string(),
+        registry_id: device.registryID(),
+    }
+}
+
+/// Reads completed GPU timestamps without waiting or submitting work.
+pub fn gpu_duration(command: &Command) -> Option<Duration> {
+    if command.status() != MTLCommandBufferStatus::Completed {
+        return None;
+    }
+    let start = command.GPUStartTime();
+    let end = command.GPUEndTime();
+    (start > 0.0 && end > start).then(|| Duration::from_secs_f64(end - start))
+}
 
 #[derive(Debug)]
 pub enum Error {

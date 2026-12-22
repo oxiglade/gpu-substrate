@@ -15,7 +15,8 @@ kernel void consume(device const float *x [[buffer(0)]], device float *y [[buffe
 fn rebind() {
     objc2::rc::autoreleasepool(|_| unsafe {
         let d = MTLCreateSystemDefaultDevice().unwrap();
-        println!("{}", d.name());
+        let info = device_info(&d);
+        println!("{info:?}");
         let q = d.newCommandQueue().unwrap();
         let opts = MTLCompileOptions::new();
         opts.setMathMode(MTLMathMode::Safe);
@@ -56,6 +57,8 @@ fn rebind() {
             let [x, y, z] = &mut banks[bank];
             let ptr = z.shared().unwrap().as_ptr();
             let command = q.commandBuffer().unwrap();
+            assert_eq!(device_info(&command.device()), info);
+            assert_eq!(gpu_duration(&command), None);
             let enc = command.computeCommandEncoder().unwrap();
             let size = |width| MTLSize {
                 width,
@@ -92,6 +95,7 @@ fn rebind() {
                 result.unwrap();
             }
             assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
+            println!("GPU duration: {:?}", gpu_duration(&command));
             assert_eq!(ptr, z.shared().unwrap().as_ptr());
             reference(&mut expected[bank], bank, start, n);
             for (b, want) in [y, z].into_iter().zip(&expected[bank]) {
