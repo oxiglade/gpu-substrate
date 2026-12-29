@@ -278,7 +278,7 @@ pub unsafe fn scope<'a>(
 
 /// The first run that failed. Later runs on the queue may have read what it left unwritten.
 ///
-/// This hasn't been tested against a real GPU failure.
+/// Tested with a command buffer that macOS timed out, but not with a kernel fault.
 #[derive(Debug)]
 pub struct Failure {
     pub run: u64,

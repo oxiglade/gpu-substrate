@@ -33,7 +33,7 @@ On CUDA, `Context::new` returns an error if there is no driver, and every call r
 
 ## What hasn't been tested
 
-No test has seen a real GPU fault yet. Metal's `Failure` and the error that CUDA's `scope` returns from its wait follow the documented behavior, but only a simulated CUDA driver has exercised the CUDA path, and nothing has exercised the Metal one. `a_failed_run` and `kernel_fault` cause real faults, so CI doesn't run them.
+No test has seen a kernel fault on a real GPU yet. On Metal, `a_failed_run` checks `Failure` against a command buffer that macOS timed out, not one whose kernel faulted. On CUDA, the error that `scope` returns from its wait has only been checked with a simulated driver. `kernel_fault` causes a real fault, so CI doesn't run it.
 
 ## Save compiled shaders
 
@@ -60,14 +60,14 @@ The tests compare both buffers bit for bit after the consumer, including guards 
 
 ```sh
 cargo test
-cargo test --release --features metal --test metal -- --ignored --test-threads=1 --skip a_failed_run
+cargo test --release --features metal --test metal -- --ignored --test-threads=1
 cargo test --release --features cuda --test cuda rebind -- --ignored
 cargo test --release --features cuda --test cuda stream_work -- --ignored
 cargo test --release --features cuda --test cuda kernel_fault -- --ignored
 cargo test --features vulkan --test vulkan -- --ignored
 ```
 
-`kernel_fault` writes to a null address and `a_failed_run` hangs the GPU, both on purpose, so run them only on a machine you can restart. A virtual Mac still hadn't stopped the kernel after 40 seconds. Metal needs an Apple GPU and macOS 15 or later for the math options in the test. CUDA uses NVRTC 12.6 and a compute 6.1 target. To compile separately, run the CUDA command with `offline_ptx` instead of `rebind`, then set `REBIND_PTX` to the absolute path of `target/rebind.ptx` on the GPU host. Vulkan needs `glslangValidator` and a host-coherent memory type.
+`kernel_fault` writes to a null address on purpose, so run it only on a machine you can restart. Metal needs an Apple GPU and macOS 15 or later for the math options in the test. CUDA uses NVRTC 12.6 and a compute 6.1 target. To compile separately, run the CUDA command with `offline_ptx` instead of `rebind`, then set `REBIND_PTX` to the absolute path of `target/rebind.ptx` on the GPU host. Vulkan needs `glslangValidator` and a host-coherent memory type.
 
 For browser WebGPU, install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen` CLI matching `Cargo.lock`. Serve `target/browser` on a secure origin or localhost and open `rebind.html`.
 

@@ -15,8 +15,7 @@ kernel void slots(device uint *out [[buffer(0)]], constant uint &add [[buffer(2)
     a[t]=t; b[t]=g*100;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     out[g*8+t]=a[7-t]+b[7-t]+add;
-}
-kernel void spin(device atomic_uint *x [[buffer(0)]]) { while (atomic_load_explicit(x, memory_order_relaxed) != 1) atomic_fetch_add_explicit(x, 2, memory_order_relaxed); }";
+}";
 
 fn size(width: usize) -> MTLSize {
     MTLSize {
@@ -289,33 +288,33 @@ fn queue_runs_in_order_without_waiting() {
 }
 
 #[test]
-#[ignore = "hangs an Apple GPU until the system stops it"]
+#[ignore = "requires Apple GPU and waits about five seconds for a timeout"]
 fn a_failed_run_is_named_and_earlier_results_survive() {
     autoreleasepool(|_| unsafe {
         let d = MTLCreateSystemDefaultDevice().unwrap();
-        let library = library(&d);
-        let p = library.pipeline(&NSString::from_str("step")).unwrap();
-        let spin = library.pipeline(&NSString::from_str("spin")).unwrap();
-        let (x, y, flag) = (shared(&d, &[1; 4]), shared(&d, &[1; 4]), shared(&d, &[0]));
+        let p = library(&d).pipeline(&NSString::from_str("step")).unwrap();
+        let (x, y) = (shared(&d, &[1; 4]), shared(&d, &[1; 4]));
+        let never = d.newSharedEvent().unwrap();
         let mut q = Queue::new(&d, 8).unwrap();
         q.run(|c| step(c, &p, &x, 4, [2, 1])).unwrap();
         q.wait().unwrap();
         assert_eq!(q.run(|c| { step(c, &p, &x, 4, [2, 1]) }).unwrap(), 2);
         assert_eq!(q.defer(|c| { step(c, &p, &y, 4, [2, 1]) }).unwrap(), 3);
-        let hang = q.defer(|c| {
-            let enc = c.computeCommandEncoder().unwrap();
-            let args = [Arg::Buffer(flag.view(0, 4, 4).unwrap())];
-            let done = dispatch(&enc, &spin, &args, Grid::Threads(size(1)), size(1));
-            enc.endEncoding();
-            done
+        let blocked = q.defer(|c| -> Result<(), Error> {
+            c.encodeWaitForEvent_value((*never).as_ref(), 1);
+            step(c, &p, &y, 4, [2, 1])
         });
-        assert_eq!(hang.unwrap(), 4);
+        assert_eq!(blocked.unwrap(), 4);
         assert_eq!(q.run(|c| { step(c, &p, &y, 4, [2, 1]) }).unwrap(), 5);
         let failure = q.wait().unwrap_err();
         println!("{failure:?}");
+        assert!(matches!(failure.error, Error::Native(_)));
         // Run 3 didn't fail itself, but it shares a command buffer with run 4.
         assert_eq!(failure.run, 3);
         assert_eq!((q.pending(), q.finished()), (0, 5));
         assert_eq!(words(&x), [7; 4]);
+        assert_eq!(q.run(|c| { step(c, &p, &x, 4, [2, 1]) }).unwrap(), 6);
+        q.wait().unwrap();
+        assert_eq!(words(&x), [15; 4]);
     });
 }
