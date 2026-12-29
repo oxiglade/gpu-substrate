@@ -291,6 +291,7 @@ pub struct Queue {
     native: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     // One entry per run, so runs that share a command buffer repeat it.
     runs: Vec<Retained<Command>>,
+    window: usize,
     open: bool,
     finished: u64,
 }
@@ -307,6 +308,7 @@ impl Queue {
         Ok(Self {
             native,
             runs: Vec::with_capacity(window),
+            window,
             open: false,
             finished: 0,
         })
@@ -362,7 +364,7 @@ impl Queue {
         open: Option<Retained<Command>>,
         record: impl FnOnce(&Command) -> Result<(), E>,
     ) -> Result<(), E> {
-        if self.runs.len() == self.runs.capacity() {
+        if self.runs.len() == self.window {
             return Err(Error::WindowFull.into());
         }
         // Metal autoreleases encoders, and a Rust thread has no pool of its own.

@@ -1,7 +1,7 @@
 use crate::{InvalidRange, View};
 pub use cudarc::driver::{DriverError, sys};
 use std::{
-    ffi::{CStr, c_void},
+    ffi::{CStr, c_char, c_void},
     marker::PhantomData,
     ptr,
     sync::{Arc, OnceLock},
@@ -24,37 +24,63 @@ impl From<DriverError> for Error {
     }
 }
 
-// `cudarc` panics when it can't find one of these.
-const SYMBOLS: [&str; 25] = [
-    "cuInit",
-    "cuDeviceGet",
-    "cuDeviceGetAttribute",
-    "cuDevicePrimaryCtxRetain",
-    "cuDevicePrimaryCtxRelease_v2",
-    "cuCtxPushCurrent_v2",
-    "cuCtxPopCurrent_v2",
-    "cuPointerGetAttribute",
-    "cuMemAlloc_v2",
-    "cuMemFree_v2",
-    "cuMemAllocHost_v2",
-    "cuMemFreeHost",
-    "cuMemcpyHtoD_v2",
-    "cuMemcpyDtoH_v2",
-    "cuMemcpyDtoHAsync_v2",
-    "cuMemcpyDtoDAsync_v2",
-    "cuMemsetD32Async",
-    "cuModuleLoadData",
-    "cuModuleGetFunction",
-    "cuModuleUnload",
-    "cuStreamCreate",
-    "cuStreamDestroy_v2",
-    "cuStreamGetCtx",
-    "cuStreamSynchronize",
-    "cuLaunchKernel",
-];
+macro_rules! driver {
+    ($($name:ident($($arg:ty),*);)*) => {
+        #[allow(non_snake_case)]
+        struct Driver {
+            $($name: unsafe extern "C" fn($($arg),*) -> sys::CUresult,)*
+        }
+
+        impl Driver {
+            /// `cudarc` looks each function up on first use, which allocates, and panics without it.
+            fn load() -> Result<Self, Error> {
+                if !unsafe { sys::is_culib_present() } {
+                    return Err(Error::MissingDriver);
+                }
+                let library = unsafe { sys::culib() };
+                Ok(Self {
+                    $($name: *unsafe { library.get(stringify!($name)) }
+                        .map_err(|_| Error::MissingSymbol(stringify!($name)))?,)*
+                })
+            }
+        }
+    };
+}
+
+driver! {
+    cuInit(u32);
+    cuDeviceGet(*mut sys::CUdevice, i32);
+    cuDeviceGetAttribute(*mut i32, sys::CUdevice_attribute, sys::CUdevice);
+    cuDevicePrimaryCtxRetain(*mut sys::CUcontext, sys::CUdevice);
+    cuDevicePrimaryCtxRelease_v2(sys::CUdevice);
+    cuCtxPushCurrent_v2(sys::CUcontext);
+    cuCtxPopCurrent_v2(*mut sys::CUcontext);
+    cuPointerGetAttribute(*mut c_void, sys::CUpointer_attribute, sys::CUdeviceptr);
+    cuMemAlloc_v2(*mut sys::CUdeviceptr, usize);
+    cuMemFree_v2(sys::CUdeviceptr);
+    cuMemAllocHost_v2(*mut *mut c_void, usize);
+    cuMemFreeHost(*mut c_void);
+    cuMemcpyHtoD_v2(sys::CUdeviceptr, *const c_void, usize);
+    cuMemcpyDtoH_v2(*mut c_void, sys::CUdeviceptr, usize);
+    cuMemcpyDtoHAsync_v2(*mut c_void, sys::CUdeviceptr, usize, sys::CUstream);
+    cuMemcpyDtoDAsync_v2(sys::CUdeviceptr, sys::CUdeviceptr, usize, sys::CUstream);
+    cuMemsetD32Async(sys::CUdeviceptr, u32, usize, sys::CUstream);
+    cuModuleLoadData(*mut sys::CUmodule, *const c_void);
+    cuModuleGetFunction(*mut sys::CUfunction, sys::CUmodule, *const c_char);
+    cuModuleUnload(sys::CUmodule);
+    cuStreamCreate(*mut sys::CUstream, u32);
+    cuStreamDestroy_v2(sys::CUstream);
+    cuStreamGetCtx(sys::CUstream, *mut sys::CUcontext);
+    cuStreamSynchronize(sys::CUstream);
+    cuLaunchKernel(
+        sys::CUfunction, u32, u32, u32, u32, u32, u32, u32, sys::CUstream,
+        *mut *mut c_void, *mut *mut c_void
+    );
+}
 
 /// A device's primary context, retained until this is dropped.
 pub struct Context {
+    driver: &'static Driver,
     device: sys::CUdevice,
     native: sys::CUcontext,
 }
@@ -65,22 +91,25 @@ unsafe impl Sync for Context {}
 
 impl Context {
     pub fn new(ordinal: i32) -> Result<Arc<Self>, Error> {
-        static PRESENT: OnceLock<bool> = OnceLock::new();
-        static MISSING: OnceLock<Option<&str>> = OnceLock::new();
+        static DRIVER: OnceLock<Driver> = OnceLock::new();
+        let driver = match DRIVER.get() {
+            Some(driver) => driver,
+            None => {
+                let loaded = Driver::load()?;
+                DRIVER.get_or_init(|| loaded)
+            }
+        };
         unsafe {
-            if !PRESENT.get_or_init(|| sys::is_culib_present()) {
-                return Err(Error::MissingDriver);
-            }
-            let absent = |name: &&str| sys::culib().get::<*const c_void>(*name).is_err();
-            if let Some(name) = MISSING.get_or_init(|| SYMBOLS.into_iter().find(absent)) {
-                return Err(Error::MissingSymbol(name));
-            }
-            sys::cuInit(0).result()?;
+            (driver.cuInit)(0).result()?;
             let mut device = 0;
-            sys::cuDeviceGet(&mut device, ordinal).result()?;
+            (driver.cuDeviceGet)(&mut device, ordinal).result()?;
             let mut native = ptr::null_mut();
-            sys::cuDevicePrimaryCtxRetain(&mut native, device).result()?;
-            Ok(Arc::new(Self { device, native }))
+            (driver.cuDevicePrimaryCtxRetain)(&mut native, device).result()?;
+            Ok(Arc::new(Self {
+                driver,
+                device,
+                native,
+            }))
         }
     }
 
@@ -90,31 +119,31 @@ impl Context {
 
     pub fn attribute(&self, attribute: sys::CUdevice_attribute) -> Result<i32, Error> {
         let mut value = 0;
-        unsafe { sys::cuDeviceGetAttribute(&mut value, attribute, self.device).result()? };
+        unsafe { (self.driver.cuDeviceGetAttribute)(&mut value, attribute, self.device).result()? };
         Ok(value)
     }
 
     /// Make this context current until the guard is dropped, which restores the thread's previous
     /// one. Everything here does this itself. Use it around other libraries' calls.
     pub fn enter(&self) -> Result<Current<'_>, Error> {
-        unsafe { sys::cuCtxPushCurrent_v2(self.native).result()? };
-        Ok(Current(PhantomData))
+        unsafe { (self.driver.cuCtxPushCurrent_v2)(self.native).result()? };
+        Ok(Current(self, PhantomData))
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let _ = unsafe { sys::cuDevicePrimaryCtxRelease_v2(self.device) };
+        let _ = unsafe { (self.driver.cuDevicePrimaryCtxRelease_v2)(self.device) };
     }
 }
 
 // The pointer keeps this on the thread that made it.
-pub struct Current<'a>(PhantomData<(&'a Context, *mut ())>);
+pub struct Current<'a>(&'a Context, PhantomData<*mut ()>);
 
 impl Drop for Current<'_> {
     fn drop(&mut self) {
         let mut context = ptr::null_mut();
-        let _ = unsafe { sys::cuCtxPopCurrent_v2(&mut context) };
+        let _ = unsafe { (self.0.driver.cuCtxPopCurrent_v2)(&mut context) };
     }
 }
 
@@ -129,7 +158,7 @@ impl Buffer {
     pub fn allocate(context: &Arc<Context>, size: usize) -> Result<Self, Error> {
         let _current = context.enter()?;
         let mut ptr = 0;
-        unsafe { sys::cuMemAlloc_v2(&mut ptr, size).result()? };
+        unsafe { (context.driver.cuMemAlloc_v2)(&mut ptr, size).result()? };
         Ok(Self {
             context: context.clone(),
             ptr,
@@ -148,7 +177,7 @@ impl Buffer {
         let _current = context.enter()?;
         let mut owner: sys::CUcontext = ptr::null_mut();
         unsafe {
-            sys::cuPointerGetAttribute(
+            (context.driver.cuPointerGetAttribute)(
                 ptr::from_mut(&mut owner).cast(),
                 sys::CUpointer_attribute::CU_POINTER_ATTRIBUTE_CONTEXT,
                 ptr,
@@ -185,7 +214,7 @@ impl Drop for Buffer {
         if self.owned
             && let Ok(_current) = self.context.enter()
         {
-            let _ = unsafe { sys::cuMemFree_v2(self.ptr) };
+            let _ = unsafe { (self.context.driver.cuMemFree_v2)(self.ptr) };
         }
     }
 }
@@ -200,9 +229,14 @@ pub unsafe fn upload(dst: View<'_, Buffer>, data: &[u8]) -> Result<(), Error> {
     }
     let _current = dst.buffer.context.enter()?;
     unsafe {
-        let copied = sys::cuMemcpyHtoD_v2(address(&dst), data.as_ptr().cast(), data.len()).result();
+        let copied = (dst.buffer.context.driver.cuMemcpyHtoD_v2)(
+            address(&dst),
+            data.as_ptr().cast(),
+            data.len(),
+        )
+        .result();
         // The driver may return once it has staged pageable memory, before the device has it.
-        let waited = sys::cuStreamSynchronize(ptr::null_mut()).result();
+        let waited = (dst.buffer.context.driver.cuStreamSynchronize)(ptr::null_mut()).result();
         waited.map_err(Error::Undrained)?;
         Ok(copied?)
     }
@@ -214,7 +248,14 @@ pub fn download(src: View<'_, Buffer>, out: &mut [u8]) -> Result<(), Error> {
         return Err(Error::InvalidArgument);
     }
     let _current = src.buffer.context.enter()?;
-    unsafe { sys::cuMemcpyDtoH_v2(out.as_mut_ptr().cast(), address(&src), out.len()).result()? };
+    unsafe {
+        (src.buffer.context.driver.cuMemcpyDtoH_v2)(
+            out.as_mut_ptr().cast(),
+            address(&src),
+            out.len(),
+        )
+        .result()?
+    };
     Ok(())
 }
 
@@ -238,7 +279,7 @@ impl HostBuffer {
         let _current = context.enter()?;
         let mut ptr = ptr::null_mut();
         unsafe {
-            sys::cuMemAllocHost_v2(&mut ptr, size).result()?;
+            (context.driver.cuMemAllocHost_v2)(&mut ptr, size).result()?;
             ptr.cast::<u8>().write_bytes(0, size);
         }
         Ok(Self {
@@ -256,7 +297,7 @@ impl HostBuffer {
 impl Drop for HostBuffer {
     fn drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
-            let _ = unsafe { sys::cuMemFreeHost(self.ptr.cast()) };
+            let _ = unsafe { (self.context.driver.cuMemFreeHost)(self.ptr.cast()) };
         }
     }
 }
@@ -275,7 +316,7 @@ impl Module {
     pub fn load(context: &Arc<Context>, ptx: &CStr) -> Result<Arc<Self>, Error> {
         let _current = context.enter()?;
         let mut native = ptr::null_mut();
-        unsafe { sys::cuModuleLoadData(&mut native, ptx.as_ptr().cast()).result()? };
+        unsafe { (context.driver.cuModuleLoadData)(&mut native, ptx.as_ptr().cast()).result()? };
         Ok(Arc::new(Self {
             context: context.clone(),
             native,
@@ -285,7 +326,10 @@ impl Module {
     pub fn pipeline(self: &Arc<Self>, entry: &CStr) -> Result<Pipeline, Error> {
         let _current = self.context.enter()?;
         let mut native = ptr::null_mut();
-        unsafe { sys::cuModuleGetFunction(&mut native, self.native, entry.as_ptr()).result()? };
+        unsafe {
+            (self.context.driver.cuModuleGetFunction)(&mut native, self.native, entry.as_ptr())
+                .result()?
+        };
         Ok(Pipeline {
             _module: self.clone(),
             native,
@@ -296,7 +340,7 @@ impl Module {
 impl Drop for Module {
     fn drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
-            let _ = unsafe { sys::cuModuleUnload(self.native) };
+            let _ = unsafe { (self.context.driver.cuModuleUnload)(self.native) };
         }
     }
 }
@@ -331,7 +375,7 @@ impl Stream {
         let _current = context.enter()?;
         let mut native = ptr::null_mut();
         let flags = sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32;
-        unsafe { sys::cuStreamCreate(&mut native, flags).result()? };
+        unsafe { (context.driver.cuStreamCreate)(&mut native, flags).result()? };
         Ok(Self {
             context: context.clone(),
             native,
@@ -344,7 +388,7 @@ impl Stream {
     pub unsafe fn import(context: &Arc<Context>, native: sys::CUstream) -> Result<Self, Error> {
         let _current = context.enter()?;
         let mut owner = ptr::null_mut();
-        unsafe { sys::cuStreamGetCtx(native, &mut owner).result()? };
+        unsafe { (context.driver.cuStreamGetCtx)(native, &mut owner).result()? };
         if owner != context.native {
             return Err(Error::WrongContext);
         }
@@ -365,7 +409,7 @@ impl Drop for Stream {
         if self.owned
             && let Ok(_current) = self.context.enter()
         {
-            let _ = unsafe { sys::cuStreamDestroy_v2(self.native) };
+            let _ = unsafe { (self.context.driver.cuStreamDestroy_v2)(self.native) };
         }
     }
 }
@@ -407,7 +451,7 @@ impl<'a> Batch<'a> {
             };
         }
         unsafe {
-            sys::cuLaunchKernel(
+            (self.stream.context.driver.cuLaunchKernel)(
                 pipeline.native,
                 grid.0,
                 grid.1,
@@ -437,7 +481,13 @@ impl<'a> Batch<'a> {
         }
         let (to, from) = (address(&dst), address(&src));
         unsafe {
-            sys::cuMemcpyDtoDAsync_v2(to, from, src.size as usize, self.stream.native).result()?
+            (self.stream.context.driver.cuMemcpyDtoDAsync_v2)(
+                to,
+                from,
+                src.size as usize,
+                self.stream.native,
+            )
+            .result()?
         };
         Ok(())
     }
@@ -452,7 +502,10 @@ impl<'a> Batch<'a> {
             return Err(Error::InvalidArgument);
         }
         let words = dst.size as usize / 4;
-        unsafe { sys::cuMemsetD32Async(start, word, words, self.stream.native).result()? };
+        unsafe {
+            (self.stream.context.driver.cuMemsetD32Async)(start, word, words, self.stream.native)
+                .result()?
+        };
         Ok(())
     }
 
@@ -469,13 +522,21 @@ impl<'a> Batch<'a> {
             return Err(Error::InvalidArgument);
         }
         let (size, stream) = (src.size as usize, self.stream.native);
-        unsafe { sys::cuMemcpyDtoHAsync_v2(dst.ptr.cast(), address(&src), size, stream).result()? };
+        unsafe {
+            (self.stream.context.driver.cuMemcpyDtoHAsync_v2)(
+                dst.ptr.cast(),
+                address(&src),
+                size,
+                stream,
+            )
+            .result()?
+        };
         Ok(())
     }
 
     fn wait(&mut self) -> Result<(), DriverError> {
         self.waited = true;
-        unsafe { sys::cuStreamSynchronize(self.stream.native).result() }
+        unsafe { (self.stream.context.driver.cuStreamSynchronize)(self.stream.native).result() }
     }
 }
 

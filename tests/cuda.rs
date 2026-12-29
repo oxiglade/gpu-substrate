@@ -107,8 +107,9 @@ fn rebind() {
             let size = (n * 4) as u64;
             let mut live = n as u32;
             let grid = (live.div_ceil(128), 1, 1);
-            let before = allocations();
+            let mut count = 0;
             finish(&stream, |batch| {
+                let before = allocations();
                 batch.launch(
                     &add,
                     [
@@ -121,6 +122,7 @@ fn rebind() {
                     block,
                     0,
                 )?;
+                count = allocations() - before;
                 // Another library's launch on the same stream.
                 let mut src = y.native() + offset;
                 let mut dst = z.native() + offset;
@@ -145,7 +147,6 @@ fn rebind() {
                 .result()?;
                 Ok(())
             });
-            let count = allocations() - before;
             reference(&mut expected[bank], bank, start, n);
             for (b, want) in [y, z].into_iter().zip(&expected[bank]) {
                 assert_eq!(words(b, WORDS), want.map(f32::to_bits));
