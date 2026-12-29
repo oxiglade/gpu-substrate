@@ -1,7 +1,14 @@
 use crate::{InvalidRange, View};
 use std::{cell::OnceCell, rc::Rc};
-use wasm_bindgen::JsValue;
-use web_sys::*;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{
+    js_sys::{Reflect, Uint8Array, global},
+    *,
+};
+
+const MAP_READ: u32 = 1;
+const COPY_DST: u32 = 8;
 
 pub struct Device {
     device: GpuDevice,
@@ -38,14 +45,36 @@ pub struct Group {
 }
 
 impl Device {
-    pub fn new(device: GpuDevice) -> Self {
-        let lost = Rc::new(OnceCell::new());
-        let status = lost.clone();
-        let event = device.lost();
-        wasm_bindgen_futures::spawn_local(async move {
-            let _ = status.set(event.await.map(Into::into).unwrap_or_else(|e| e));
+    /// Ask the browser for a device. It refuses limits and features that the adapter lacks.
+    pub async fn request(info: &GpuDeviceDescriptor) -> Result<Self, JsValue> {
+        // Workers have a navigator too, but no window.
+        let navigator = Reflect::get(&global(), &"navigator".into())?;
+        let gpu = Reflect::get(&navigator, &"gpu".into())?;
+        if gpu.is_undefined() {
+            return Err("this browser has no WebGPU".into());
+        }
+        let adapter = gpu.unchecked_into::<Gpu>().request_adapter().await?;
+        let adapter = adapter.into_option().ok_or("no WebGPU adapter")?;
+        let new = Self::new(adapter.request_device_with_descriptor(info).await?);
+        let (event, lost) = (new.device.lost(), new.lost.clone());
+        spawn_local(async move {
+            let _ = lost.set(event.await.map(Into::into).unwrap_or_else(|e| e));
         });
-        Self { device, lost }
+        Ok(new)
+    }
+
+    /// Use a device the caller owns. Watch its `lost` promise yourself, because [`Self::submit`]
+    /// can't report the loss: a callback here would keep this page in memory as long as the device
+    /// lives.
+    pub fn new(device: GpuDevice) -> Self {
+        Self {
+            device,
+            lost: Rc::default(),
+        }
+    }
+
+    pub fn native(&self) -> &GpuDevice {
+        &self.device
     }
 
     pub fn allocate(&self, info: &GpuBufferDescriptor) -> Result<Buffer, JsValue> {
@@ -66,6 +95,49 @@ impl Device {
             device: self.device.clone(),
             native,
         })
+    }
+
+    /// Submit one compute pass now. The future reports its errors, and needs no wait otherwise.
+    pub fn run(
+        &self,
+        record: impl FnOnce(&GpuComputePassEncoder) -> Result<(), JsValue>,
+    ) -> impl Future<Output = Result<(), JsValue>> {
+        self.submit(|| {
+            let encoder = self.device.create_command_encoder();
+            let pass = encoder.begin_compute_pass();
+            record(&pass)?;
+            pass.end();
+            Ok(encoder.finish())
+        })
+    }
+
+    /// Copy out a range after the work submitted so far. The buffer needs `COPY_SRC` usage, and
+    /// the range multiples of four bytes.
+    pub async fn read(&self, from: View<'_, Buffer>) -> Result<Vec<u8>, JsValue> {
+        if from.buffer.device != self.device {
+            return Err("foreign buffer".into());
+        }
+        let (offset, size) = (from.offset as f64, from.size as f64);
+        let info = GpuBufferDescriptor::new_with_f64(size, MAP_READ | COPY_DST);
+        let to = self.device.create_buffer(&info)?;
+        let copied = self.submit(|| {
+            let encoder = self.device.create_command_encoder();
+            encoder.copy_buffer_to_buffer_with_f64_and_f64_and_f64(
+                from.buffer.native(),
+                offset,
+                &to,
+                0.,
+                size,
+            )?;
+            Ok(encoder.finish())
+        });
+        let mapped = JsFuture::from(to.map_async(MAP_READ));
+        let (copied, mapped) = (copied.await, mapped.await);
+        let bytes = copied
+            .and(mapped)
+            .and_then(|_| Ok(Uint8Array::new(&to.get_mapped_range()?.into()).to_vec()));
+        to.destroy();
+        bytes
     }
 
     /// Pop all scopes before yielding so other work on this device cannot enter them.

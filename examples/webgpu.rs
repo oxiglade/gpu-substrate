@@ -19,15 +19,34 @@ pub struct Bank {
 }
 
 #[wasm_bindgen]
-pub async fn prepare(
-    device: GpuDevice,
-    add: GpuComputePipelineDescriptor,
-    consume: GpuComputePipelineDescriptor,
-) -> Result<Kernels, JsValue> {
-    let gpu = Device::new(device);
-    let add = gpu.prepare(&add).await?;
-    let consume = gpu.prepare(&consume).await?;
-    Ok(Kernels { gpu, add, consume })
+pub struct Gpu(Device);
+
+#[wasm_bindgen]
+pub async fn request(info: GpuDeviceDescriptor) -> Result<Gpu, JsValue> {
+    Ok(Gpu(Device::request(&info).await?))
+}
+
+#[wasm_bindgen]
+pub fn borrow(device: GpuDevice) -> Gpu {
+    Gpu(Device::new(device))
+}
+
+#[wasm_bindgen]
+impl Gpu {
+    pub fn device(&self) -> GpuDevice {
+        self.0.native().clone()
+    }
+
+    pub async fn prepare(
+        self,
+        add: GpuComputePipelineDescriptor,
+        consume: GpuComputePipelineDescriptor,
+    ) -> Result<Kernels, JsValue> {
+        let gpu = self.0;
+        let add = gpu.prepare(&add).await?;
+        let consume = gpu.prepare(&consume).await?;
+        Ok(Kernels { gpu, add, consume })
+    }
 }
 
 #[wasm_bindgen]
@@ -53,6 +72,22 @@ impl Kernels {
             y: y.native().clone(),
             z: z.native().clone(),
         })
+    }
+
+    /// Consume again and read the result, waiting for the read first.
+    pub async fn consume(&self, bank: &Bank, offset: u32, n: u32) -> Result<Vec<u8>, JsValue> {
+        let run = self.gpu.run(|pass| {
+            let grid = [n.div_ceil(128), 1, 1];
+            self.consume
+                .dispatch(pass, &bank.consumer, &[offset, offset], grid)
+        });
+        let z = self.gpu.import(bank.z.clone());
+        let bytes = self
+            .gpu
+            .read(z.view(offset.into(), 4 * u64::from(n), 4).unwrap());
+        let bytes = bytes.await;
+        run.await?;
+        bytes
     }
 
     pub async fn run(
