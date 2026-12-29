@@ -194,6 +194,7 @@ fn queue_runs_in_order_without_waiting() {
         let d = MTLCreateSystemDefaultDevice().unwrap();
         let p = library(&d).pipeline(&NSString::from_str("step")).unwrap();
         let x = shared(&d, &[1, 2, 3, 4]);
+        assert!(matches!(Queue::new(&d, 0), Err(Error::InvalidArgument)));
         let mut q = Queue::new(&d, 5).unwrap();
         let mut commands = Vec::new();
         let mut note = |c: &Command| commands.push(std::ptr::from_ref(c) as usize);

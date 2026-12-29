@@ -113,7 +113,6 @@ impl Buffer {
     }
 }
 
-/// Compiled source that can supply several pipelines.
 pub struct Library(Retained<ProtocolObject<dyn MTLLibrary>>);
 
 impl Library {
@@ -156,7 +155,8 @@ pub enum Grid {
 
 /// # Safety
 /// Match the shader ABI, access bounds, hazards and device launch limits. Everything must belong to
-/// the encoder's device, and the encoder must still be open.
+/// the encoder's device, and the encoder must still be open. Until the work finishes, hold no
+/// [`Buffer::contents`] slice of a buffer it writes, and don't write any buffer it uses.
 pub unsafe fn dispatch(
     encoder: &Encoder,
     pipeline: &Pipeline,
@@ -296,12 +296,16 @@ pub struct Queue {
     finished: u64,
 }
 
-// SAFETY: Its command buffers are reached only through `&mut self`.
+// SAFETY: Its command buffers are reached only through `&mut self`, and callers of `run` and
+// `defer` promise not to keep them.
 unsafe impl Send for Queue {}
 
 impl Queue {
-    /// Reserve room for `window` unfinished runs, so that recording doesn't allocate in Rust.
+    /// Reserve room for `window` runs between waits, so that recording doesn't allocate in Rust.
     pub fn new(device: &Device, window: usize) -> Result<Self, Error> {
+        if window == 0 {
+            return Err(Error::InvalidArgument);
+        }
         let native = device
             .newCommandQueueWithMaxCommandBufferCount(window.max(64))
             .ok_or(Error::Allocation)?;
@@ -331,15 +335,15 @@ impl Queue {
     /// or [`Error::WindowFull`] until the caller waits. A failed recording is never submitted.
     ///
     /// # Safety
-    /// End every encoder before returning, even on an error, and don't commit the command. Until the
-    /// run finishes, don't touch from the host any storage it writes or write any it reads. Metal keeps
-    /// the bound resources alive.
+    /// End every encoder before returning, even on an error or panic. Don't commit the command or
+    /// use it after returning. Until the run finishes, hold no host slice of storage it writes, and
+    /// don't write any it reads. Metal keeps the bound resources alive.
     pub unsafe fn run<E: From<Error>>(
         &mut self,
         record: impl FnOnce(&Command) -> Result<(), E>,
     ) -> Result<u64, E> {
         self.submit();
-        self.record(None, record)?;
+        self.record(record)?;
         self.runs.last().unwrap().commit();
         Ok(self.finished + self.runs.len() as u64)
     }
@@ -353,20 +357,19 @@ impl Queue {
         &mut self,
         record: impl FnOnce(&Command) -> Result<(), E>,
     ) -> Result<u64, E> {
-        let open = self.runs.last().filter(|_| self.open).cloned();
-        self.record(open, record)?;
+        self.record(record)?;
         self.open = true;
         Ok(self.finished + self.runs.len() as u64)
     }
 
     fn record<E: From<Error>>(
         &mut self,
-        open: Option<Retained<Command>>,
         record: impl FnOnce(&Command) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.runs.len() == self.window {
             return Err(Error::WindowFull.into());
         }
+        let open = self.runs.last().filter(|_| self.open).cloned();
         // Metal autoreleases encoders, and a Rust thread has no pool of its own.
         autoreleasepool(|_| {
             let command = match open {

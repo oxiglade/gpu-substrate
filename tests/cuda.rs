@@ -35,7 +35,7 @@ fn module(ctx: &Arc<Context>) -> Arc<Module> {
     let ptx = std::env::var_os("REBIND_PTX").map_or_else(compile, |path| {
         CString::new(std::fs::read(path).unwrap()).unwrap()
     });
-    Module::load(ctx, &ptx).unwrap()
+    unsafe { Module::load(ctx, &ptx) }.unwrap()
 }
 
 fn whole(b: &Buffer, bytes: usize) -> View<'_, Buffer> {
@@ -144,7 +144,8 @@ fn rebind() {
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 )
-                .result()?;
+                .result()
+                .unwrap();
                 Ok(())
             });
             reference(&mut expected[bank], bank, start, n);
@@ -166,6 +167,10 @@ fn stream_work_runs_in_order_and_drains() {
     let step = module(&ctx).pipeline(c"step").unwrap();
     let [x, y, extra] = [(); 3].map(|_| Buffer::allocate(&ctx, 32).unwrap());
     let mut status = HostBuffer::allocate(&ctx, 8).unwrap();
+    assert!(matches!(
+        HostBuffer::allocate(&ctx, 0),
+        Err(Error::InvalidArgument)
+    ));
     let n = 6u32.to_ne_bytes();
     unsafe {
         upload(whole(&extra, 32), &bytes(&[0, 1, 2, 3, 4, 5, 6, 7])).unwrap();

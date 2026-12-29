@@ -1,11 +1,27 @@
 use crate::{InvalidRange, View};
-pub use cudarc::driver::{DriverError, sys};
+pub use cudarc::driver::sys;
 use std::{
     ffi::{CStr, c_char, c_void},
     marker::PhantomData,
     ptr,
     sync::{Arc, OnceLock},
 };
+
+/// The driver's own status code, which may be newer than the ones `sys` lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverError(pub u32);
+
+#[repr(transparent)]
+struct Status(u32);
+
+impl Status {
+    fn result(self) -> Result<(), DriverError> {
+        match self.0 {
+            0 => Ok(()),
+            code => Err(DriverError(code)),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -28,7 +44,7 @@ macro_rules! driver {
     ($($name:ident($($arg:ty),*);)*) => {
         #[allow(non_snake_case)]
         struct Driver {
-            $($name: unsafe extern "C" fn($($arg),*) -> sys::CUresult,)*
+            $($name: unsafe extern "C" fn($($arg),*) -> Status,)*
         }
 
         impl Driver {
@@ -124,8 +140,9 @@ impl Context {
     }
 
     /// Make this context current until the guard is dropped, which restores the thread's previous
-    /// one. Everything here does this itself. Use it around other libraries' calls.
-    pub fn enter(&self) -> Result<Current<'_>, Error> {
+    /// one. Drop guards in reverse order. Everything here does this itself. Use it around other
+    /// libraries' calls.
+    pub fn enter(&self) -> Result<Current<'_>, DriverError> {
         unsafe { (self.driver.cuCtxPushCurrent_v2)(self.native).result()? };
         Ok(Current(self, PhantomData))
     }
@@ -276,6 +293,9 @@ unsafe impl Sync for HostBuffer {}
 
 impl HostBuffer {
     pub fn allocate(context: &Arc<Context>, size: usize) -> Result<Self, Error> {
+        if size == 0 {
+            return Err(Error::InvalidArgument);
+        }
         let _current = context.enter()?;
         let mut ptr = ptr::null_mut();
         unsafe {
@@ -302,7 +322,6 @@ impl Drop for HostBuffer {
     }
 }
 
-/// Loaded code that can supply several pipelines.
 pub struct Module {
     context: Arc<Context>,
     native: sys::CUmodule,
@@ -313,7 +332,9 @@ unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 
 impl Module {
-    pub fn load(context: &Arc<Context>, ptx: &CStr) -> Result<Arc<Self>, Error> {
+    /// # Safety
+    /// `ptx` must be PTX text. The driver would read a binary image past the end of the string.
+    pub unsafe fn load(context: &Arc<Context>, ptx: &CStr) -> Result<Arc<Self>, Error> {
         let _current = context.enter()?;
         let mut native = ptr::null_mut();
         unsafe { (context.driver.cuModuleLoadData)(&mut native, ptx.as_ptr().cast()).result()? };
@@ -429,7 +450,7 @@ pub struct Batch<'a> {
 impl<'a> Batch<'a> {
     /// # Safety
     /// Match the function ABI (including scalar byte lengths), bounds and hazards. Everything must
-    /// belong to the stream's context.
+    /// belong to the stream's context. If the scope's wait fails, don't touch or free the storage.
     pub unsafe fn launch<const N: usize>(
         &mut self,
         pipeline: &'a Pipeline,
@@ -470,7 +491,7 @@ impl<'a> Batch<'a> {
     }
 
     /// # Safety
-    /// Both ranges must belong to the stream's context and must not overlap.
+    /// As for [`Batch::launch`], and the ranges must not overlap.
     pub unsafe fn copy(
         &mut self,
         src: View<'a, Buffer>,
@@ -495,7 +516,7 @@ impl<'a> Batch<'a> {
     /// Fill a range with one 32-bit word. Its offset and size must be multiples of four.
     ///
     /// # Safety
-    /// The range must belong to the stream's context.
+    /// As for [`Batch::launch`].
     pub unsafe fn fill(&mut self, dst: View<'a, Buffer>, word: u32) -> Result<(), Error> {
         let start = address(&dst);
         if !start.is_multiple_of(4) || !dst.size.is_multiple_of(4) {
@@ -512,7 +533,7 @@ impl<'a> Batch<'a> {
     /// Copy to the start of `dst`, which can be read once the scope ends.
     ///
     /// # Safety
-    /// The range must belong to the stream's context.
+    /// As for [`Batch::launch`], including `dst`.
     pub unsafe fn read(
         &mut self,
         src: View<'a, Buffer>,
@@ -536,6 +557,8 @@ impl<'a> Batch<'a> {
 
     fn wait(&mut self) -> Result<(), DriverError> {
         self.waited = true;
+        // The callback may have changed the current context, which decides what a null stream means.
+        let _current = self.stream.context.enter()?;
         unsafe { (self.stream.context.driver.cuStreamSynchronize)(self.stream.native).result() }
     }
 }
@@ -554,7 +577,7 @@ impl Drop for Batch<'_> {
 /// where the stream's context is current.
 ///
 /// Returns the callback's result and the wait's. If the wait failed, the GPU may still be using the
-/// borrowed storage.
+/// borrowed storage. After a panic there is nowhere to report that, so the process aborts.
 pub fn scope<'a, T>(
     stream: &'a Stream,
     record: impl FnOnce(&mut Batch<'a>) -> T,
