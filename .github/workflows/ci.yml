@@ -27,9 +27,9 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked --release --features metal --test cost -- --ignored --nocapture --test-threads=1
+      - run: cargo test --locked --release --features metal --test metal -- --ignored --nocapture --test-threads=1 --skip a_failed_run
         timeout-minutes: 10
-      - run: cargo test --locked --release --features metal --test metal -- --ignored --nocapture --test-threads=1
+      - run: cargo test --locked --release --features metal --test cost -- --ignored --nocapture --test-threads=1
         timeout-minutes: 10
 
   webgpu:

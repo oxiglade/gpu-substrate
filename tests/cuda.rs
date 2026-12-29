@@ -49,10 +49,8 @@ fn bytes(words: &[u32]) -> Vec<u8> {
 fn words(b: &Buffer, n: usize) -> Vec<u32> {
     let mut out = vec![0; n * 4];
     download(whole(b, n * 4), &mut out).unwrap();
-    let chunks = out.chunks_exact(4);
-    chunks
-        .map(|w| u32::from_ne_bytes(w.try_into().unwrap()))
-        .collect()
+    let (words, _) = out.as_chunks();
+    words.iter().map(|w| u32::from_ne_bytes(*w)).collect()
 }
 
 fn finish<'a>(stream: &'a Stream, record: impl FnOnce(&mut Batch<'a>) -> Result<(), Error>) {

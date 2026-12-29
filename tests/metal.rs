@@ -41,10 +41,8 @@ fn shared(d: &Device, words: &[u32]) -> Buffer {
 }
 
 fn words(b: &Buffer) -> Vec<u32> {
-    let bytes = b.contents().unwrap().chunks_exact(4);
-    bytes
-        .map(|w| u32::from_ne_bytes(w.try_into().unwrap()))
-        .collect()
+    let (words, _) = b.contents().unwrap().as_chunks();
+    words.iter().map(|w| u32::from_ne_bytes(*w)).collect()
 }
 
 /// x = x * by + add, for the first `n` words. The order of two steps changes the result.

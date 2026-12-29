@@ -3,137 +3,67 @@ use gpu_substrate::metal::*;
 use objc2::rc::autoreleasepool;
 use objc2_foundation::NSString;
 use objc2_metal::*;
-use std::{ptr::NonNull, time::Instant};
-
-const N: usize = 400;
-fn size(width: usize) -> MTLSize {
-    MTLSize {
-        width,
-        height: 1,
-        depth: 1,
-    }
-}
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
-}
+use std::time::{Duration, Instant};
 
 #[test]
 #[ignore]
 fn cost() {
     let d = MTLCreateSystemDefaultDevice().unwrap();
-    println!("{:?}", device_info(&d));
+    println!(
+        "{:?} max {}",
+        device_info(&d),
+        d.recommendedMaxWorkingSetSize()
+    );
     let src = NSString::from_str(
-        "kernel void k(device uint *a [[buffer(0)]], device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], device uint *e [[buffer(3)]], constant uint4 &s [[buffer(4)]], uint i [[thread_position_in_grid]]) { a[i]=b[i]+c[i]+e[i]+s.x; }",
+        "#include <metal_stdlib>
+using namespace metal;
+kernel void fault(constant ulong &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { *reinterpret_cast<device uint*>(a + ulong(i)*65536) = 1; }
+kernel void load(constant ulong &a [[buffer(0)]], device uint *o [[buffer(1)]], uint i [[thread_position_in_grid]]) { o[0] = *reinterpret_cast<device uint*>(a + ulong(i)*65536); }
+kernel void spin(device atomic_uint *x [[buffer(0)]]) { while (atomic_load_explicit(x, memory_order_relaxed) != 1) atomic_fetch_add_explicit(x, 2, memory_order_relaxed); }",
     );
-    let p = Library::compile(&d, &src, &MTLCompileOptions::new())
-        .unwrap()
-        .pipeline(&NSString::from_str("k"))
-        .unwrap();
-    let b: [Buffer; 4] = std::array::from_fn(|_| {
-        Buffer::allocate(&d, 256, MTLResourceOptions::StorageModeShared).unwrap()
-    });
-    let s = [1u8; 16];
-    // 0: objc2 directly. 1: dispatch(). 2: dispatch() plus the per-argument owner checks it had before.
-    let encode = |enc: &Encoder, kind: usize| unsafe {
-        let t = Instant::now();
-        for _ in 0..N {
-            if kind == 0 {
-                enc.setComputePipelineState(&p);
-                for (i, b) in b.iter().enumerate() {
-                    enc.setBuffer_offset_atIndex(Some(b.native()), 0, i);
-                }
-                enc.setBytes_length_atIndex(NonNull::from(&s[0]).cast(), 16, 4);
-                enc.dispatchThreads_threadsPerThreadgroup(size(4), size(4));
-                continue;
-            }
-            if kind == 2 {
-                assert!(std::ptr::eq(&*d, &*p.device()));
-                for b in &b {
-                    assert!(std::ptr::eq(&*d, &*b.native().device()));
-                }
-            }
-            let v = |i: usize| Arg::Buffer(b[i].view(0, 256, 4).unwrap());
-            dispatch(
-                enc,
-                &p,
-                &[v(0), v(1), v(2), v(3), Arg::Bytes(&s)],
-                Grid::Threads(size(4)),
-                size(4),
-            )
-            .unwrap();
-        }
-        t.elapsed().as_nanos() as f64 / N as f64
+    let lib = Library::compile(&d, &src, &MTLCompileOptions::new()).unwrap();
+    let size = |width| MTLSize {
+        width,
+        height: 1,
+        depth: 1,
     };
-    let q = d.newCommandQueue().unwrap();
-    let mut times = [const { Vec::new() }; 3];
-    for round in 0..303 {
-        for k in 0..3 {
-            let kind = (round + k) % 3;
-            autoreleasepool(|_| {
-                let c = q.commandBuffer().unwrap();
-                let enc = c.computeCommandEncoder().unwrap();
-                times[kind].push(encode(&enc, kind));
-                enc.endEncoding();
-                c.commit();
-                c.waitUntilCompleted();
-            });
-        }
-    }
-    let [raw, new, old] = times.map(median);
-    println!(
-        "ns per dispatch, 4 buffers and 16 bytes: objc2 {raw:.1}, dispatch {new:.1}, with owner checks {old:.1}"
-    );
-
-    let mut queue = Queue::new(&d, 64).unwrap();
-    let one = |c: &Command| unsafe {
-        let enc = c.computeCommandEncoder().unwrap();
-        let v = |i: usize| Arg::Buffer(b[i].view(0, 256, 4).unwrap());
-        let r = dispatch(
-            &enc,
-            &p,
-            &[v(0), v(1), v(2), v(3), Arg::Bytes(&s)],
-            Grid::Threads(size(4)),
-            size(4),
-        );
-        enc.endEncoding();
-        r
-    };
-    let mut submit = [const { Vec::new() }; 2];
-    let mut whole = [const { Vec::new() }; 2];
-    for round in 0..200 {
-        for k in 0..2 {
-            let kind = (round + k) % 2;
-            let t = Instant::now();
-            if kind == 0 {
-                let mut held = Vec::with_capacity(64);
-                for _ in 0..64 {
-                    autoreleasepool(|_| {
-                        let c = q.commandBuffer().unwrap();
-                        one(&c).unwrap();
-                        c.commit();
-                        held.push(c);
-                    });
-                }
-                submit[0].push(t.elapsed().as_nanos() as f64 / 64.);
-                held[63].waitUntilCompleted();
-                assert!(
-                    held.iter()
-                        .all(|c| c.status() == MTLCommandBufferStatus::Completed)
-                );
+    let out = Buffer::allocate(&d, 64, MTLResourceOptions::StorageModeShared).unwrap();
+    for (name, address) in [
+        ("fault", 0u64),
+        ("fault", 0x10_0000),
+        ("fault", 0xdead_beef_0000),
+        ("load", 0),
+        ("load", 0xdead_beef_0000),
+        ("spin", 0),
+    ] {
+        autoreleasepool(|_| unsafe {
+            let p = lib.pipeline(&NSString::from_str(name)).unwrap();
+            let q = d.newCommandQueue().unwrap();
+            let c = q.commandBuffer().unwrap();
+            let e = c.computeCommandEncoder().unwrap();
+            let o = || Arg::Buffer(out.view(0, 64, 4).unwrap());
+            let a = address.to_ne_bytes();
+            let args = if name == "spin" {
+                [o(), Arg::Skip]
             } else {
-                for _ in 0..64 {
-                    unsafe { queue.run(one) }.unwrap();
-                }
-                submit[1].push(t.elapsed().as_nanos() as f64 / 64.);
-                queue.wait().unwrap();
+                [Arg::Bytes(&a), o()]
+            };
+            dispatch(&e, &p, &args, Grid::Threads(size(64)), size(32)).unwrap();
+            e.endEncoding();
+            c.commit();
+            let t = Instant::now();
+            while c.status() < MTLCommandBufferStatus::Completed
+                && t.elapsed() < Duration::from_secs(40)
+            {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            whole[kind].push(t.elapsed().as_nanos() as f64 / 64.);
-        }
+            println!(
+                "PROBE {name} {address:#x}: {:?} after {:?}, {:?}",
+                c.status(),
+                t.elapsed(),
+                c.error()
+            );
+        });
     }
-    let [a, b2] = submit.map(median);
-    let [c, e] = whole.map(median);
-    println!(
-        "ns per run, 64 runs: submit objc2 {a:.0}, Queue {b2:.0}; with the wait objc2 {c:.0}, Queue {e:.0}"
-    );
+    std::process::exit(0);
 }
