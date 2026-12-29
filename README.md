@@ -56,14 +56,14 @@ The tests compare both buffers bit for bit after the consumer, including guards 
 
 ```sh
 cargo test
-cargo test --release --features metal --test metal -- --ignored --test-threads=1
+cargo test --release --features metal --test metal -- --ignored --test-threads=1 --skip a_failed_run
 cargo test --release --features cuda --test cuda rebind -- --ignored
 cargo test --release --features cuda --test cuda stream_work -- --ignored
 cargo test --release --features cuda --test cuda kernel_fault -- --ignored
 cargo test --features vulkan --test vulkan -- --ignored
 ```
 
-`a_failed_run` hangs the GPU on purpose until macOS stops it. Metal needs an Apple GPU and macOS 15 or later for the math options in the test. CUDA uses NVRTC 12.6 and a compute 6.1 target. To compile separately, run the CUDA command with `offline_ptx` instead of `rebind`, then set `REBIND_PTX` to the absolute path of `target/rebind.ptx` on the GPU host. Vulkan needs `glslangValidator` and a host-coherent memory type.
+`a_failed_run` hangs the GPU on purpose, so run it by itself on a Mac you can restart. A virtual Mac still hadn't stopped the kernel after 40 seconds. Metal needs an Apple GPU and macOS 15 or later for the math options in the test. CUDA uses NVRTC 12.6 and a compute 6.1 target. To compile separately, run the CUDA command with `offline_ptx` instead of `rebind`, then set `REBIND_PTX` to the absolute path of `target/rebind.ptx` on the GPU host. Vulkan needs `glslangValidator` and a host-coherent memory type.
 
 For browser WebGPU, install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen` CLI matching `Cargo.lock`. Serve `target/browser` on a secure origin or localhost and open `rebind.html`.
 
