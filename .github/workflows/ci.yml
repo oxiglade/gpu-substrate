@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, native-primitives]
 
 permissions:
   contents: read
@@ -27,6 +27,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - run: cargo test --locked --release --features metal --test cost -- --ignored --nocapture --test-threads=1
+        timeout-minutes: 10
       - run: cargo test --locked --release --features metal --test metal -- --ignored --nocapture --test-threads=1
         timeout-minutes: 10
 
