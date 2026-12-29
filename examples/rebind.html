@@ -53,16 +53,49 @@ window.visit = async device => {
     return String(new Float32Array((await kernels.consume(args, 256, 3)).buffer)) === '-9999,-9999,-9999,10,12,14';
 };
 
+/** A made-up compiler, where a shader with a crashing entry point takes down whatever else compiles. */
+async function retries() {
+    const gpu = await request({}, []);
+    const d = gpu.device();
+    const flying = new Set();
+    let started = 0;
+    d.createComputePipelineAsync = ({crashes}) => new Promise((resolve, reject) => {
+        const fail = () => reject(new GPUPipelineError('crashed', {reason: 'internal'}));
+        started++;
+        flying.add(fail);
+        setTimeout(() => {
+            if (!flying.delete(fail)) return;
+            if (!crashes) return resolve({});
+            fail();
+            for (const other of flying) other();
+            flying.clear();
+        }, crashes ? 10 : 30);
+    });
+    const [good, bad] = [{crashes: false}, {crashes: true}];
+    for (const [infos, want] of [[[bad], 'false false'], [[good, bad], 'true true,false true']]) {
+        started = 0;
+        const ended = String(await gpu.compile(infos));
+        if (ended !== want || started !== (infos.length === 1 ? 1 : 4))
+            throw Error(`${infos.length} compiling: ${ended} in ${started} attempts`);
+    }
+    const lost = gpu.compile([good, bad]);
+    d.destroy();
+    if (String(await lost) !== 'false false,false false') throw Error('retried on a lost device');
+}
+
 async function test() {
     const name = 'maxStorageBufferBindingSize';
+    const feature = 'timestamp-query';
+    if (!adapter.features.has(feature)) throw Error('this adapter cannot test features');
     const default_ = (await adapter.requestDevice()).limits[name];
     const most = adapter.limits[name];
     if (most <= default_) throw Error('this adapter cannot test limits');
-    const {d, kernels, scalar, read, banks} = await setup(await request({requiredLimits: {[name]: most}}));
+    const {d, kernels, scalar, read, banks} = await setup(await request({requiredLimits: {[name]: most}}, [feature, 'no-such-feature']));
+    if (!d.features.has(feature)) throw Error(`asked for ${feature}, did not get it`);
     const escaped = [];
     d.onuncapturederror = ({error}) => escaped.push(error.message);
     if (d.limits[name] !== most) throw Error(`asked for ${most} bytes, got ${d.limits[name]}`);
-    await request({requiredLimits: {[name]: most + 4}}).then(
+    await request({requiredLimits: {[name]: most + 4}}, []).then(
         () => { throw Error('impossible limit accepted'); },
         e => { if (e.name !== 'OperationError') throw e; });
     const live = new Uint32Array(1);
@@ -81,6 +114,7 @@ async function test() {
         read.unmap();
         if (bad !== -1) throw Error(`n=${n}, wrong word ${bad}`);
     }
+    await retries();
     // Reads and runs take effect in the order of the calls, whichever is awaited first.
     live[0] = 129;
     d.queue.writeBuffer(scalar, 0, live);
@@ -109,7 +143,7 @@ async function test() {
     } catch (e) {
         if (e !== reason) throw e;
     }
-    return `PASS ${adapter.info.architecture}: 3840 words, requested limit granted, misaligned ranges rejected, device loss reported`;
+    return `PASS ${adapter.info.architecture}: 3840 words, requested limit and feature granted, crashed neighbour retried, misaligned ranges rejected, device loss reported`;
 }
 if (location.hash !== '#frame') test().then(text => result.textContent = text, e => result.textContent = `FAIL ${e.message ?? e}`);
 </script>

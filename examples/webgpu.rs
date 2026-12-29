@@ -22,8 +22,9 @@ pub struct Bank {
 pub struct Gpu(Device);
 
 #[wasm_bindgen]
-pub async fn request(info: GpuDeviceDescriptor) -> Result<Gpu, JsValue> {
-    Ok(Gpu(Device::request(&info).await?))
+pub async fn request(info: GpuDeviceDescriptor, optional: Vec<String>) -> Result<Gpu, JsValue> {
+    let optional: Vec<_> = optional.iter().map(String::as_str).collect();
+    Ok(Gpu(Device::request(&info, &optional).await?))
 }
 
 #[wasm_bindgen]
@@ -35,6 +36,21 @@ pub fn borrow(device: GpuDevice) -> Gpu {
 impl Gpu {
     pub fn device(&self) -> GpuDevice {
         self.0.native().clone()
+    }
+
+    /// Compile these together, and return how each ended and whether it was retried.
+    pub async fn compile(&self, infos: Vec<GpuComputePipelineDescriptor>) -> Vec<String> {
+        let compile = |info: GpuComputePipelineDescriptor| {
+            let start =
+                move |d: &GpuDevice| d.create_compute_pipeline_async(&info).unchecked_into();
+            self.0.compile(start)
+        };
+        let mut ended = vec![];
+        for compiling in infos.into_iter().map(compile).collect::<Vec<_>>() {
+            let ok = compiling.ready().await.is_ok();
+            ended.push(format!("{ok} {}", compiling.retried()));
+        }
+        ended
     }
 
     pub async fn prepare(

@@ -39,7 +39,7 @@ web-sys = { version = "0.3", optional = true, features = [
     "Gpu", "GpuAdapter", "GpuBindGroup", "GpuBindGroupDescriptor", "GpuBindGroupEntry", "GpuBindGroupLayout",
     "GpuBuffer", "GpuBufferBinding", "GpuBufferDescriptor", "GpuCommandBuffer", "GpuCommandEncoder",
     "GpuComputePassEncoder", "GpuComputePipeline", "GpuComputePipelineDescriptor",
-    "GpuDevice", "GpuDeviceDescriptor", "GpuDeviceLostInfo", "GpuError", "GpuErrorFilter", "GpuQueue",
+    "GpuDevice", "GpuDeviceDescriptor", "GpuDeviceLostInfo", "GpuError", "GpuErrorFilter", "GpuQueue", "GpuSupportedFeatures", "Window",
 ] }
 
 [[example]]

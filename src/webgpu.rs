@@ -1,9 +1,12 @@
 use crate::{InvalidRange, View};
-use std::{cell::OnceCell, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    rc::Rc,
+};
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{
-    js_sys::{Reflect, Uint8Array, global},
+    js_sys::{JsString, Promise, Reflect, Uint8Array, global},
     *,
 };
 
@@ -45,8 +48,9 @@ pub struct Group {
 }
 
 impl Device {
-    /// Ask the browser for a device. It refuses limits and features that the adapter lacks.
-    pub async fn request(info: &GpuDeviceDescriptor) -> Result<Self, JsValue> {
+    /// Ask the browser for a device with the `optional` features that the adapter has. The browser
+    /// refuses limits that the adapter lacks.
+    pub async fn request(info: &GpuDeviceDescriptor, optional: &[&str]) -> Result<Self, JsValue> {
         // Workers have a navigator too, but no window.
         let navigator = Reflect::get(&global(), &"navigator".into())?;
         let gpu = Reflect::get(&navigator, &"gpu".into())?;
@@ -55,6 +59,9 @@ impl Device {
         }
         let adapter = gpu.unchecked_into::<Gpu>().request_adapter().await?;
         let adapter = adapter.into_option().ok_or("no WebGPU adapter")?;
+        let supported = adapter.features();
+        let features = optional.iter().filter(|name| supported.has(name));
+        info.set_required_features(&features.map(|&f| f.into()).collect::<Vec<JsString>>());
         let new = Self::new(adapter.request_device_with_descriptor(info).await?);
         let (event, lost) = (new.device.lost(), new.lost.clone());
         spawn_local(async move {
@@ -77,6 +84,11 @@ impl Device {
         &self.device
     }
 
+    /// Why the device was lost, if it came from [`Self::request`].
+    pub fn lost(&self) -> Option<&GpuDeviceLostInfo> {
+        self.lost.get().map(JsCast::unchecked_ref)
+    }
+
     pub fn allocate(&self, info: &GpuBufferDescriptor) -> Result<Buffer, JsValue> {
         Ok(self.import(self.device.create_buffer(info)?))
     }
@@ -90,11 +102,24 @@ impl Device {
     }
 
     pub async fn prepare(&self, info: &GpuComputePipelineDescriptor) -> Result<Pipeline, JsValue> {
-        let native = self.device.create_compute_pipeline_async(info).await?;
+        let info = info.clone();
+        let compiling =
+            self.compile(move |d| d.create_compute_pipeline_async(&info).unchecked_into());
         Ok(Pipeline {
             device: self.device.clone(),
-            native,
+            native: compiling.ready().await?.unchecked_into(),
         })
+    }
+
+    /// Start compiling a pipeline now. `start` runs again if another shader's crash took it down.
+    pub fn compile(&self, start: impl Fn(&GpuDevice) -> Promise + 'static) -> Compiling {
+        let device = self.device.clone();
+        let first = start(&device);
+        let retried = Rc::new(Cell::new(false));
+        Compiling {
+            pipeline: future_to_promise(compile(device, first, start, retried.clone())),
+            retried,
+        }
     }
 
     /// Submit one compute pass now. The future reports its errors, and needs no wait otherwise.
@@ -184,6 +209,23 @@ impl Device {
     }
 }
 
+/// A pipeline that compiles in the background.
+#[derive(Clone)]
+pub struct Compiling {
+    pipeline: Promise,
+    retried: Rc<Cell<bool>>,
+}
+
+impl Compiling {
+    pub fn ready(&self) -> JsFuture {
+        self.pipeline.clone().into()
+    }
+
+    pub fn retried(&self) -> bool {
+        self.retried.get()
+    }
+}
+
 impl Pipeline {
     /// Reserve immutable bind groups before recording. Use uniform slots for scalars.
     pub fn group(&self, buffers: &[View<'_, Buffer>]) -> Result<Group, JsValue> {
@@ -229,4 +271,91 @@ impl Pipeline {
         pass.dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(x, y, z);
         Ok(())
     }
+}
+
+// The browser has one shader compiler for all its devices, so every [`Device`] here shares these.
+thread_local! {
+    static COMPILING: Cell<u32> = const { Cell::new(0) };
+    static CRASHES: Cell<u32> = const { Cell::new(0) };
+    static FAILED_RETRIES: Cell<u32> = const { Cell::new(0) };
+}
+
+type Compiled = Result<JsValue, JsValue>;
+
+/// Retry `first` once if it failed together with another pipeline. One shader that crashes Apple's
+/// compiler takes down the others compiling with it, and those compile when tried alone. A shader
+/// that crashes by itself crashes every time, and each attempt takes seconds.
+async fn compile(
+    device: GpuDevice,
+    first: Promise,
+    start: impl Fn(&GpuDevice) -> Promise,
+    retried: Rc<Cell<bool>>,
+) -> Compiled {
+    let before = CRASHES.get();
+    let error = match attempt(first).await {
+        Err(error) if crashed(&error) => error,
+        result => return result,
+    };
+    // Pipelines that fail together are rejected a few milliseconds apart.
+    sleep().await?;
+    let together = CRASHES.get() - before > 1;
+    loop {
+        check(&device).await?;
+        if !together || FAILED_RETRIES.get() >= 2 {
+            return Err(error);
+        }
+        // Another crash would take down whatever else is compiling.
+        if COMPILING.get() == 0 {
+            break;
+        }
+        sleep().await?;
+    }
+    retried.set(true);
+    let result = attempt(start(&device)).await;
+    if result.as_ref().is_err_and(crashed) {
+        FAILED_RETRIES.set(FAILED_RETRIES.get() + 1);
+    }
+    check(&device).await?;
+    result
+}
+
+async fn attempt(compiling: Promise) -> Compiled {
+    COMPILING.set(COMPILING.get() + 1);
+    let result = JsFuture::from(compiling).await;
+    COMPILING.set(COMPILING.get() - 1);
+    if result.as_ref().is_err_and(crashed) {
+        CRASHES.set(CRASHES.get() + 1);
+    }
+    result
+}
+
+/// Why a pipeline failed: `validation` for a wrong shader, or `internal` for a crashed compiler.
+pub fn reason(error: &JsValue) -> Option<String> {
+    Reflect::get(error, &"reason".into()).ok()?.as_string()
+}
+
+fn crashed(error: &JsValue) -> bool {
+    reason(error).as_deref() == Some("internal")
+}
+
+/// Fails if `device` is lost. Chrome reports every pipeline as compiled on a lost device, but no
+/// browser maps its buffers. Waiting for `lost` would keep this page in memory as long as the
+/// device lives.
+async fn check(device: &GpuDevice) -> Result<(), JsValue> {
+    let buffer = device.create_buffer(&GpuBufferDescriptor::new(4, MAP_READ))?;
+    let mapped = JsFuture::from(buffer.map_async(MAP_READ)).await;
+    buffer.destroy();
+    match mapped {
+        Ok(_) => Ok(()),
+        Err(_) => Err("the device was lost".into()),
+    }
+}
+
+async fn sleep() -> Compiled {
+    let wait = Promise::new(&mut |resolve, _| {
+        // Workers have the same function.
+        let window: Window = global().unchecked_into();
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 50);
+    });
+    JsFuture::from(wait).await
 }
