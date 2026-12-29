@@ -4,15 +4,32 @@
 
 | Feature | Prepare once | Bind and submit |
 | --- | --- | --- |
-| `metal` | MSL, entry point and `MTLCompileOptions` | Pass buffers and inline bytes in slot order on an existing compute encoder. `dispatch` takes exact thread and group sizes. `submit` ends that encoder and commits its command. |
-| `cuda` | PTX and entry point on a `CudaContext` | `launch` submits immediately to the supplied stream with explicit grid, block and shared memory sizes. Pass device ranges and scalar bytes in parameter order. |
+| `metal` | MSL and `MTLCompileOptions` as a `Library`, then one pipeline for each entry point | Pass buffers, inline bytes and skipped slots in order on a compute encoder, with threadgroup memory in its own slots. `dispatch` takes exact threads or whole threadgroups. `Queue` submits runs without waiting. |
+| `cuda` | PTX as a `Module` on a `Context`, then one pipeline for each entry point | `launch` submits immediately to the `Stream` with explicit grid, block and shared memory sizes. Pass device ranges, null pointers and scalar bytes in parameter order. `copy`, `fill` and `read` join the same stream. |
 | `vulkan` | Native compute descriptor, layout and optional cache | Reserve a separate set 0 per outstanding dispatch. `dispatch` updates consecutive storage bindings and pushes bytes at offset zero. `submit` ends the command buffer and submits it with your fence. |
 | `webgpu` | Browser compute descriptor, then one immutable group per buffer combination | Select a group and dynamic offsets on an open pass. Use a reserved uniform slot for scalars. `Device::run` records one pass, submits it and returns a completion future. `Device::submit` does the same with your encoder. `Device::read` copies a range back. |
 | `wgpu` | `Gpu::prepare` binds WGSL and a fixed group | The original `Gpu`, `Dispatch` and `wgpu` exports remain available with this feature. `encode` opens its own pass. |
 
-`Buffer::view(offset, size, alignment)` checks a nonempty byte range against capacity and checks the starting offset. Supply the alignment required by the device and shader. Metal and CUDA pass addresses, so the kernel must respect the declared extent. The caller owns alias checks, barriers and synchronization with other queues. An unsafe import requires the true device, extent and backing lifetime. Never free, remap or overwrite an imported allocation while the GPU uses it.
+`Buffer::view(offset, size, alignment)` checks a nonempty byte range against capacity and checks the starting offset. Supply the alignment required by the device and shader. Metal and CUDA pass addresses, so the kernel must respect the declared extent. The caller also makes sure that everything in a dispatch belongs to one device, and owns alias checks, barriers and synchronization with other queues. An unsafe import requires the true device, extent and backing lifetime. Never free, remap or overwrite an imported allocation while the GPU uses it.
 
-On Metal, CUDA and Vulkan, put all dependent work in one `scope`, including native consumers. Nothing submits on scope exit. Leaving the scope waits for outstanding submissions, even after an early error or panic, before releasing the Rust borrows. CUDA also allows an explicit `wait` inside the scope. Metal's `shared()` takes an exclusive borrow of shared storage and never stages it. Raw commands outside these bindings remain the caller's responsibility. WebGPU retains submitted resources and reports validation, memory and internal errors through the future. It reports device loss only for a device from `Device::request`. For a device passed to `Device::new`, its owner watches the `lost` promise.
+On Metal, CUDA and Vulkan, put all dependent work in one `scope`, including native consumers. Nothing submits on scope exit. Leaving the scope waits for outstanding submissions, even after an early error or panic, before releasing the Rust borrows. CUDA waits at the end even if only another library used the stream, and `Error::Undrained` means the wait failed and the GPU may still be using the storage. Metal's `shared()` and `contents()` borrow shared storage in place. Raw commands outside these bindings remain the caller's responsibility. WebGPU retains submitted resources and reports validation, memory and internal errors through the future. It reports device loss only for a device from `Device::request`. For a device passed to `Device::new`, its owner watches the `lost` promise.
+
+## Submit Metal work without waiting
+
+`metal::Queue` keeps a fixed number of unfinished runs. `run` submits a command buffer at once. `defer` adds to an open one, which the next `run`, `submit` or `wait` submits.
+
+```rust
+let mut queue = Queue::new(&device, 64)?;
+let first = unsafe { queue.run(|command| encode(command, &a))? };
+let second = unsafe { queue.defer(|command| encode(command, &b))? };
+if let Err(failure) = queue.wait() {
+    // Runs before `failure.run` finished. Treat what later runs wrote as invalid.
+}
+```
+
+The callback gets the native command buffer, so it can create its own encoders, signal an event or pass the command to Objective-C. The borrow checker can't see unfinished runs, so don't read or write their storage from the host until `wait` returns. Runs that share a command buffer fail together, and `Failure` names the first. When the window is full, `run` and `defer` return `Error::WindowFull` and the caller decides when to wait.
+
+On CUDA, `Context::new` returns an error if there is no driver, and every call restores the thread's previous context. `Context::enter` does the same around calls to other libraries, such as cuBLAS.
 
 ## Save compiled shaders
 
@@ -39,12 +56,14 @@ The tests compare both buffers bit for bit after the consumer, including guards 
 
 ```sh
 cargo test
-cargo test --release --features metal --test metal -- --ignored
+cargo test --release --features metal --test metal -- --ignored --test-threads=1
 cargo test --release --features cuda --test cuda rebind -- --ignored
+cargo test --release --features cuda --test cuda stream_work -- --ignored
+cargo test --release --features cuda --test cuda kernel_fault -- --ignored
 cargo test --features vulkan --test vulkan -- --ignored
 ```
 
-Metal needs an Apple GPU and macOS 15 or later for the math options in the test. CUDA uses NVRTC 12.6 and a compute 6.1 target. To compile separately, run the CUDA command with `offline_ptx` instead of `rebind`, then set `REBIND_PTX` to the absolute path of `target/rebind.ptx` on the GPU host. Vulkan needs `glslangValidator` and a host-coherent memory type.
+`a_failed_run` hangs the GPU on purpose until macOS stops it. Metal needs an Apple GPU and macOS 15 or later for the math options in the test. CUDA uses NVRTC 12.6 and a compute 6.1 target. To compile separately, run the CUDA command with `offline_ptx` instead of `rebind`, then set `REBIND_PTX` to the absolute path of `target/rebind.ptx` on the GPU host. Vulkan needs `glslangValidator` and a host-coherent memory type.
 
 For browser WebGPU, install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen` CLI matching `Cargo.lock`. Serve `target/browser` on a secure origin or localhost and open `rebind.html`.
 
