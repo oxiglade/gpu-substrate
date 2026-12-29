@@ -31,6 +31,10 @@ The callback gets the native command buffer, so it can create its own encoders, 
 
 On CUDA, `Context::new` returns an error if there is no driver, and every call restores the thread's previous context. `Context::enter` does the same around calls to other libraries, such as cuBLAS.
 
+## What hasn't been tested
+
+No test has seen a real GPU fault yet. Metal's `Failure` and the error that CUDA's `scope` returns from its wait follow the documented behavior, but only a simulated CUDA driver has exercised the CUDA path, and nothing has exercised the Metal one. `a_failed_run` and `kernel_fault` cause real faults, so CI doesn't run them.
+
 ## Save compiled shaders
 
 The `store` feature keeps compiled shaders and kernels on disk, so that a program doesn't compile them again the next time it starts. It works on Linux and doesn't touch the GPU: the caller decides what to save and what identifies it.
@@ -63,7 +67,7 @@ cargo test --release --features cuda --test cuda kernel_fault -- --ignored
 cargo test --features vulkan --test vulkan -- --ignored
 ```
 
-`a_failed_run` hangs the GPU on purpose, so run it by itself on a Mac you can restart. A virtual Mac still hadn't stopped the kernel after 40 seconds. Metal needs an Apple GPU and macOS 15 or later for the math options in the test. CUDA uses NVRTC 12.6 and a compute 6.1 target. To compile separately, run the CUDA command with `offline_ptx` instead of `rebind`, then set `REBIND_PTX` to the absolute path of `target/rebind.ptx` on the GPU host. Vulkan needs `glslangValidator` and a host-coherent memory type.
+`kernel_fault` writes to a null address and `a_failed_run` hangs the GPU, both on purpose, so run them only on a machine you can restart. A virtual Mac still hadn't stopped the kernel after 40 seconds. Metal needs an Apple GPU and macOS 15 or later for the math options in the test. CUDA uses NVRTC 12.6 and a compute 6.1 target. To compile separately, run the CUDA command with `offline_ptx` instead of `rebind`, then set `REBIND_PTX` to the absolute path of `target/rebind.ptx` on the GPU host. Vulkan needs `glslangValidator` and a host-coherent memory type.
 
 For browser WebGPU, install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen` CLI matching `Cargo.lock`. Serve `target/browser` on a secure origin or localhost and open `rebind.html`.
 

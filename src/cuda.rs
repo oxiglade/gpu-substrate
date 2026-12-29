@@ -578,6 +578,8 @@ impl Drop for Batch<'_> {
 ///
 /// Returns the callback's result and the wait's. If the wait failed, the GPU may still be using the
 /// borrowed storage. After a panic there is nowhere to report that, so the process aborts.
+///
+/// Reporting a failed wait hasn't been tested against a real GPU fault.
 pub fn scope<'a, T>(
     stream: &'a Stream,
     record: impl FnOnce(&mut Batch<'a>) -> T,
