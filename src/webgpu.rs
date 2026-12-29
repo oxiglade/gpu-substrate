@@ -6,7 +6,7 @@ use std::{
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{
-    js_sys::{JsString, Promise, Reflect, Uint8Array, global},
+    js_sys::{Object, Promise, Reflect, Uint8Array, global},
     *,
 };
 
@@ -48,8 +48,8 @@ pub struct Group {
 }
 
 impl Device {
-    /// Ask the browser for a device with the `optional` features that the adapter has. The browser
-    /// refuses limits that the adapter lacks.
+    /// Ask the browser for a device, adding the `optional` features that the adapter has. The browser
+    /// refuses limits and required features that the adapter lacks.
     pub async fn request(info: &GpuDeviceDescriptor, optional: &[&str]) -> Result<Self, JsValue> {
         // Workers have a navigator too, but no window.
         let navigator = Reflect::get(&global(), &"navigator".into())?;
@@ -60,9 +60,12 @@ impl Device {
         let adapter = gpu.unchecked_into::<Gpu>().request_adapter().await?;
         let adapter = adapter.into_option().ok_or("no WebGPU adapter")?;
         let supported = adapter.features();
-        let features = optional.iter().filter(|name| supported.has(name));
-        info.set_required_features(&features.map(|&f| f.into()).collect::<Vec<JsString>>());
-        let new = Self::new(adapter.request_device_with_descriptor(info).await?);
+        let optional = optional.iter().filter(|name| supported.has(name));
+        let mut features = info.get_required_features().map_or(vec![], |f| f.to_vec());
+        features.extend(optional.map(|&f| f.into()));
+        let info: GpuDeviceDescriptor = Object::assign(&Object::new(), info).unchecked_into();
+        info.set_required_features(&features);
+        let new = Self::new(adapter.request_device_with_descriptor(&info).await?);
         let (event, lost) = (new.device.lost(), new.lost.clone());
         spawn_local(async move {
             let _ = lost.set(event.await.map(Into::into).unwrap_or_else(|e| e));
@@ -101,6 +104,7 @@ impl Device {
         }
     }
 
+    /// Leave `info` unchanged until this ends, because a retry reads it again.
     pub async fn prepare(&self, info: &GpuComputePipelineDescriptor) -> Result<Pipeline, JsValue> {
         let info = info.clone();
         let compiling =
@@ -273,7 +277,8 @@ impl Pipeline {
     }
 }
 
-// The browser has one shader compiler for all its devices, so every [`Device`] here shares these.
+// The browser has one shader compiler for all its devices, so they share these. Another WebAssembly
+// module has its own, so neither sees the other's crashes.
 thread_local! {
     static COMPILING: Cell<u32> = const { Cell::new(0) };
     static CRASHES: Cell<u32> = const { Cell::new(0) };
@@ -342,13 +347,21 @@ fn crashed(error: &JsValue) -> bool {
 /// browser maps its buffers. Waiting for `lost` would keep this page in memory as long as the
 /// device lives.
 async fn check(device: &GpuDevice) -> Result<(), JsValue> {
-    let buffer = device.create_buffer(&GpuBufferDescriptor::new(4, MAP_READ))?;
-    let mapped = JsFuture::from(buffer.map_async(MAP_READ)).await;
+    device.push_error_scope(GpuErrorFilter::OutOfMemory);
+    // Safari reports mapping a lost device's buffer as a validation error too.
+    device.push_error_scope(GpuErrorFilter::Validation);
+    let buffer = device.create_buffer(&GpuBufferDescriptor::new(4, MAP_READ));
+    let mapping = buffer.map(|b| (b.map_async(MAP_READ), b));
+    let (invalid, full) = (device.pop_error_scope(), device.pop_error_scope());
+    let (mapped, buffer) = mapping?;
+    let mapped = JsFuture::from(mapped).await;
     buffer.destroy();
-    match mapped {
-        Ok(_) => Ok(()),
-        Err(_) => Err("the device was lost".into()),
+    let _ = invalid.await;
+    let full = full.await.is_ok_and(|error| !error.is_null());
+    if mapped.is_ok() || full {
+        return Ok(());
     }
+    Err("the device was lost".into())
 }
 
 async fn sleep() -> Compiled {

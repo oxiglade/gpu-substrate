@@ -55,7 +55,7 @@ window.visit = async device => {
 
 /** A made-up compiler, where a shader with a crashing entry point takes down whatever else compiles. */
 async function retries() {
-    const gpu = await request({}, []);
+    const gpu = await request({requiredLimits: {maxBufferSize: adapter.limits.maxBufferSize}}, []);
     const d = gpu.device();
     const flying = new Set();
     let started = 0;
@@ -72,15 +72,24 @@ async function retries() {
         }, crashes ? 10 : 30);
     });
     const [good, bad] = [{crashes: false}, {crashes: true}];
-    for (const [infos, want] of [[[bad], 'false false'], [[good, bad], 'true true,false true']]) {
+    for (const [infos, want] of [[[bad], 'internal false'], [[good, bad], 'ok true,internal true']]) {
         started = 0;
         const ended = String(await gpu.compile(infos));
         if (ended !== want || started !== (infos.length === 1 ? 1 : 4))
             throw Error(`${infos.length} compiling: ${ended} in ${started} attempts`);
     }
+    // A full GPU isn't a lost one.
+    const escaped = [];
+    d.onuncapturederror = ({error}) => escaped.push(error.message);
+    const {maxBufferSize: size} = d.limits;
+    d.createBuffer = () => GPUDevice.prototype.createBuffer.call(d, {size, usage: GPUBufferUsage.MAP_READ});
+    const full = String(await gpu.compile([bad]));
+    delete d.createBuffer;
+    await d.queue.onSubmittedWorkDone();
+    if (full !== 'internal false' || escaped.length) throw Error(`full GPU: ${full}, uncaptured: ${escaped}`);
     const lost = gpu.compile([good, bad]);
     d.destroy();
-    if (String(await lost) !== 'false false,false false') throw Error('retried on a lost device');
+    if (String(await lost) !== 'lost false,lost false') throw Error('retried on a lost device');
 }
 
 async function test() {
@@ -90,8 +99,11 @@ async function test() {
     const default_ = (await adapter.requestDevice()).limits[name];
     const most = adapter.limits[name];
     if (most <= default_) throw Error('this adapter cannot test limits');
-    const {d, kernels, scalar, read, banks} = await setup(await request({requiredLimits: {[name]: most}}, [feature, 'no-such-feature']));
-    if (!d.features.has(feature)) throw Error(`asked for ${feature}, did not get it`);
+    const required = 'indirect-first-instance';
+    const info = {requiredLimits: {[name]: most}, requiredFeatures: [required]};
+    const {d, kernels, scalar, read, banks} = await setup(await request(info, [feature, 'no-such-feature']));
+    for (const f of [required, feature]) if (!d.features.has(f)) throw Error(`asked for ${f}, did not get it`);
+    if (String(info.requiredFeatures) !== required) throw Error('changed the caller\'s descriptor');
     const escaped = [];
     d.onuncapturederror = ({error}) => escaped.push(error.message);
     if (d.limits[name] !== most) throw Error(`asked for ${most} bytes, got ${d.limits[name]}`);

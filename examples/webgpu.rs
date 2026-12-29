@@ -47,8 +47,11 @@ impl Gpu {
         };
         let mut ended = vec![];
         for compiling in infos.into_iter().map(compile).collect::<Vec<_>>() {
-            let ok = compiling.ready().await.is_ok();
-            ended.push(format!("{ok} {}", compiling.retried()));
+            let end = match compiling.ready().await {
+                Ok(_) => "ok".into(),
+                Err(error) => reason(&error).unwrap_or("lost".into()),
+            };
+            ended.push(format!("{end} {}", compiling.retried()));
         }
         ended
     }
