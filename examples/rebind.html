@@ -50,7 +50,7 @@ window.visit = async device => {
     const {y, args} = banks[0];
     d.queue.writeBuffer(scalar, 0, new Uint32Array([3]));
     d.queue.writeBuffer(y, 256, new Float32Array([5, 6, 7]));
-    return String(new Float32Array((await kernels.consume(args, 256, 3)).buffer)) === '10,12,14';
+    return String(new Float32Array((await kernels.consume(args, 256, 3)).buffer)) === '-9999,-9999,-9999,10,12,14';
 };
 
 async function test() {
@@ -59,6 +59,8 @@ async function test() {
     const most = adapter.limits[name];
     if (most <= default_) throw Error('this adapter cannot test limits');
     const {d, kernels, scalar, read, banks} = await setup(await request({requiredLimits: {[name]: most}}));
+    const escaped = [];
+    d.onuncapturederror = ({error}) => escaped.push(error.message);
     if (d.limits[name] !== most) throw Error(`asked for ${most} bytes, got ${d.limits[name]}`);
     await request({requiredLimits: {[name]: most + 4}}).then(
         () => { throw Error('impossible limit accepted'); },
@@ -79,21 +81,25 @@ async function test() {
         read.unmap();
         if (bad !== -1) throw Error(`n=${n}, wrong word ${bad}`);
     }
-    // The run is submitted before the read, though only the read is awaited first.
+    // Reads and runs take effect in the order of the calls, whichever is awaited first.
     live[0] = 129;
     d.queue.writeBuffer(scalar, 0, live);
     d.queue.writeBuffer(banks[1].y, 512, Float32Array.from({length: 129}, (_,i) => i * i));
+    const want = [...banks[1].expected.slice(768, 897), ...Array.from({length: 129}, (_,i) => 2 * i * i)];
     const got = new Float32Array((await kernels.consume(banks[1].args, 512, 129)).buffer);
-    if (got.length !== 129 || got.some((v,i) => v !== 2 * i * i)) throw Error('wrong words read');
+    if (got.length !== 258 || got.some((v,i) => v !== want[i])) throw Error('wrong words read');
     for (const run of [
         () => kernels.run(banks[0].args, d.createCommandEncoder(), read, 1, 129),
         () => kernels.consume(banks[0].args, 4, 129),
+        () => kernels.read(banks[0].args, 6),
     ]) try {
         await run();
-        throw Error('misaligned dynamic offset accepted');
+        throw Error('misaligned range accepted');
     } catch (e) {
         if (!(e instanceof GPUValidationError)) throw e;
     }
+    await d.queue.onSubmittedWorkDone();
+    if (escaped.length) throw Error(`uncaptured: ${escaped}`);
     const encoder = d.createCommandEncoder();
     d.destroy();
     const reason = await d.lost;
@@ -103,7 +109,7 @@ async function test() {
     } catch (e) {
         if (e !== reason) throw e;
     }
-    return `PASS ${adapter.info.architecture}: 3840 words, requested limit granted, misaligned offset rejected, device loss reported`;
+    return `PASS ${adapter.info.architecture}: 3840 words, requested limit granted, misaligned ranges rejected, device loss reported`;
 }
 if (location.hash !== '#frame') test().then(text => result.textContent = text, e => result.textContent = `FAIL ${e.message ?? e}`);
 </script>

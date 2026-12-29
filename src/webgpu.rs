@@ -1,7 +1,7 @@
 use crate::{InvalidRange, View};
 use std::{cell::OnceCell, rc::Rc};
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::spawn_local;
 use web_sys::{
     js_sys::{Reflect, Uint8Array, global},
     *,
@@ -63,9 +63,9 @@ impl Device {
         Ok(new)
     }
 
-    /// Use a device the caller owns. Watch its `lost` promise yourself, because [`Self::submit`]
-    /// can't report the loss: a callback here would keep this page in memory as long as the device
-    /// lives.
+    /// Use a device another page or library owns. Its owner watches the `lost` promise, because
+    /// [`Self::submit`] can't report the loss: a callback here would keep this page in memory as
+    /// long as the device lives.
     pub fn new(device: GpuDevice) -> Self {
         Self {
             device,
@@ -111,16 +111,18 @@ impl Device {
         })
     }
 
-    /// Copy out a range after the work submitted so far. The buffer needs `COPY_SRC` usage, and
+    /// Copy a range out now, after the work submitted so far. The buffer needs `COPY_SRC` usage, and
     /// the range multiples of four bytes.
-    pub async fn read(&self, from: View<'_, Buffer>) -> Result<Vec<u8>, JsValue> {
-        if from.buffer.device != self.device {
-            return Err("foreign buffer".into());
-        }
-        let (offset, size) = (from.offset as f64, from.size as f64);
-        let info = GpuBufferDescriptor::new_with_f64(size, MAP_READ | COPY_DST);
-        let to = self.device.create_buffer(&info)?;
-        let copied = self.submit(|| {
+    pub fn read(&self, from: View<'_, Buffer>) -> impl Future<Output = Result<Vec<u8>, JsValue>> {
+        let to = Rc::new(OnceCell::new());
+        let staging = to.clone();
+        let copied = self.submit(move || {
+            if from.buffer.device != self.device {
+                return Err("foreign buffer".into());
+            }
+            let (offset, size) = (from.offset as f64, from.size as f64);
+            let info = GpuBufferDescriptor::new_with_f64(size, MAP_READ | COPY_DST);
+            let to = self.device.create_buffer(&info)?;
             let encoder = self.device.create_command_encoder();
             encoder.copy_buffer_to_buffer_with_f64_and_f64_and_f64(
                 from.buffer.native(),
@@ -129,15 +131,17 @@ impl Device {
                 0.,
                 size,
             )?;
+            let _ = staging.set(to);
             Ok(encoder.finish())
         });
-        let mapped = JsFuture::from(to.map_async(MAP_READ));
-        let (copied, mapped) = (copied.await, mapped.await);
-        let bytes = copied
-            .and(mapped)
-            .and_then(|_| Ok(Uint8Array::new(&to.get_mapped_range()?.into()).to_vec()));
-        to.destroy();
-        bytes
+        async move {
+            copied.await?;
+            let to: &GpuBuffer = to.get().unwrap();
+            to.map_async(MAP_READ).await?;
+            let bytes = Uint8Array::new(&to.get_mapped_range()?.into()).to_vec();
+            to.destroy();
+            Ok(bytes)
+        }
     }
 
     /// Pop all scopes before yielding so other work on this device cannot enter them.
@@ -148,8 +152,9 @@ impl Device {
         let d = &self.device;
         for filter in [
             GpuErrorFilter::Internal,
-            GpuErrorFilter::OutOfMemory,
             GpuErrorFilter::Validation,
+            // Popped first, because using a buffer that didn't fit is a validation error too.
+            GpuErrorFilter::OutOfMemory,
         ] {
             d.push_error_scope(filter);
         }

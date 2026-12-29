@@ -74,20 +74,24 @@ impl Kernels {
         })
     }
 
-    /// Consume again and read the result, waiting for the read first.
+    /// Read, consume again and read the result, waiting for the last read first.
     pub async fn consume(&self, bank: &Bank, offset: u32, n: u32) -> Result<Vec<u8>, JsValue> {
+        let z = self.gpu.import(bank.z.clone());
+        let view = || z.view(offset.into(), 4 * u64::from(n), 4).unwrap();
+        let before = self.gpu.read(view());
         let run = self.gpu.run(|pass| {
             let grid = [n.div_ceil(128), 1, 1];
             self.consume
                 .dispatch(pass, &bank.consumer, &[offset, offset], grid)
         });
-        let z = self.gpu.import(bank.z.clone());
-        let bytes = self
-            .gpu
-            .read(z.view(offset.into(), 4 * u64::from(n), 4).unwrap());
-        let bytes = bytes.await;
+        let after = self.gpu.read(view()).await;
         run.await?;
-        bytes
+        Ok([before.await?, after?].concat())
+    }
+
+    pub async fn read(&self, bank: &Bank, size: u32) -> Result<Vec<u8>, JsValue> {
+        let z = self.gpu.import(bank.z.clone());
+        self.gpu.read(z.view(0, size.into(), 1).unwrap()).await
     }
 
     pub async fn run(
