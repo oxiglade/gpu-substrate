@@ -48,7 +48,10 @@ pub enum Error {
     Incomplete(MTLCommandBufferStatus),
 }
 
-pub struct Buffer(Retained<ProtocolObject<dyn MTLBuffer>>);
+pub struct Buffer {
+    native: Retained<ProtocolObject<dyn MTLBuffer>>,
+    size: usize,
+}
 
 // SAFETY: Metal buffers may be used from any thread, and host writes need `&mut`.
 unsafe impl Send for Buffer {}
@@ -65,18 +68,21 @@ impl Buffer {
         }
         device
             .newBufferWithLength_options(size, options)
-            .map(Self)
+            .map(|native| Self { native, size })
             .ok_or(Error::Allocation)
     }
 
     /// # Safety
     /// Keep any external backing alive and exclude other host/GPU access while borrowed.
     pub unsafe fn import(buffer: &ProtocolObject<dyn MTLBuffer>) -> Self {
-        Self(unsafe { Retained::retain(buffer as *const _ as *mut _).unwrap() })
+        Self {
+            native: unsafe { Retained::retain(buffer as *const _ as *mut _).unwrap() },
+            size: buffer.length(),
+        }
     }
 
     pub fn native(&self) -> &ProtocolObject<dyn MTLBuffer> {
-        &self.0
+        &self.native
     }
 
     pub fn view(
@@ -85,24 +91,24 @@ impl Buffer {
         size: u64,
         alignment: u64,
     ) -> Result<View<'_, Self>, InvalidRange> {
-        View::new(self, self.0.length() as u64, offset, size, alignment)
+        View::new(self, self.size as u64, offset, size, alignment)
     }
 
     pub fn contents(&self) -> Option<&[u8]> {
-        if self.0.storageMode() != MTLStorageMode::Shared {
+        if self.native.storageMode() != MTLStorageMode::Shared {
             return None;
         }
         Some(unsafe {
-            std::slice::from_raw_parts(self.0.contents().as_ptr().cast(), self.0.length())
+            std::slice::from_raw_parts(self.native.contents().as_ptr().cast(), self.size)
         })
     }
 
     pub fn shared(&mut self) -> Option<&mut [u8]> {
-        if self.0.storageMode() != MTLStorageMode::Shared {
+        if self.native.storageMode() != MTLStorageMode::Shared {
             return None;
         }
         Some(unsafe {
-            std::slice::from_raw_parts_mut(self.0.contents().as_ptr().cast(), self.0.length())
+            std::slice::from_raw_parts_mut(self.native.contents().as_ptr().cast(), self.size)
         })
     }
 }
