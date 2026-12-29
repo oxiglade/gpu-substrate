@@ -77,17 +77,18 @@ impl Kernels {
         z: GpuBuffer,
         scalar: GpuBuffer,
     ) -> Result<Bank, JsValue> {
-        let [x, y, z, scalar] = [x, y, z, scalar].map(|b| self.gpu.import(b));
+        let [x, y, z, scalar] = [x, y, z, scalar].map(Buffer::from);
         let bind = |p: &Pipeline, a: &Buffer, b: &Buffer| {
-            p.group(&[
+            let views = [
                 a.view(0, 1548, 256).unwrap(),
                 b.view(0, 1548, 256).unwrap(),
                 scalar.view(0, 4, 256).unwrap(),
-            ])
+            ];
+            self.gpu.group(p, &views)
         };
         Ok(Bank {
-            producer: bind(&self.add, &x, &y)?,
-            consumer: bind(&self.consume, &y, &z)?,
+            producer: bind(&self.add, &x, &y),
+            consumer: bind(&self.consume, &y, &z),
             y: y.native().clone(),
             z: z.native().clone(),
         })
@@ -95,13 +96,13 @@ impl Kernels {
 
     /// Read, consume again and read the result, waiting for the last read first.
     pub async fn consume(&self, bank: &Bank, offset: u32, n: u32) -> Result<Vec<u8>, JsValue> {
-        let z = self.gpu.import(bank.z.clone());
+        let z = Buffer::from(bank.z.clone());
         let view = || z.view(offset.into(), 4 * u64::from(n), 4).unwrap();
         let before = self.gpu.read(view());
         let run = self.gpu.run(|pass| {
             let grid = [n.div_ceil(128), 1, 1];
-            self.consume
-                .dispatch(pass, &bank.consumer, &[offset, offset], grid)
+            let offsets = [offset, offset];
+            dispatch(pass, &self.consume, Some(&bank.consumer), &offsets, grid)
         });
         let after = self.gpu.read(view()).await;
         run.await?;
@@ -109,7 +110,7 @@ impl Kernels {
     }
 
     pub async fn read(&self, bank: &Bank, size: u32) -> Result<Vec<u8>, JsValue> {
-        let z = self.gpu.import(bank.z.clone());
+        let z = Buffer::from(bank.z.clone());
         self.gpu.read(z.view(0, size.into(), 1).unwrap()).await
     }
 
@@ -126,9 +127,8 @@ impl Kernels {
                 let pass = encoder.begin_compute_pass();
                 let grid = [n.div_ceil(128), 1, 1];
                 let offsets = [offset, offset];
-                self.add.dispatch(&pass, &bank.producer, &offsets, grid)?;
-                self.consume
-                    .dispatch(&pass, &bank.consumer, &offsets, grid)?;
+                dispatch(&pass, &self.add, Some(&bank.producer), &offsets, grid)?;
+                dispatch(&pass, &self.consume, Some(&bank.consumer), &offsets, grid)?;
                 pass.end();
                 for (dst, b) in [(0, &bank.y), (2560, &bank.z)] {
                     encoder

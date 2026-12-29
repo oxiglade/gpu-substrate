@@ -13,19 +13,27 @@ use web_sys::{
 const MAP_READ: u32 = 1;
 const COPY_DST: u32 = 8;
 
+pub type Pipeline = GpuComputePipeline;
+pub type Group = GpuBindGroup;
+
 pub struct Device {
     device: GpuDevice,
+    queue: GpuQueue,
     lost: Rc<OnceCell<JsValue>>,
 }
 
-pub struct Buffer {
-    device: GpuDevice,
-    native: GpuBuffer,
+/// WebGPU itself rejects a buffer from another device.
+pub struct Buffer(GpuBuffer);
+
+impl From<GpuBuffer> for Buffer {
+    fn from(native: GpuBuffer) -> Self {
+        Self(native)
+    }
 }
 
 impl Buffer {
     pub fn native(&self) -> &GpuBuffer {
-        &self.native
+        &self.0
     }
     pub fn view(
         &self,
@@ -33,18 +41,8 @@ impl Buffer {
         size: u64,
         alignment: u64,
     ) -> Result<View<'_, Self>, InvalidRange> {
-        View::new(self, self.native.size() as u64, offset, size, alignment)
+        View::new(self, self.0.size() as u64, offset, size, alignment)
     }
-}
-
-pub struct Pipeline {
-    device: GpuDevice,
-    native: GpuComputePipeline,
-}
-
-pub struct Group {
-    device: GpuDevice,
-    native: GpuBindGroup,
 }
 
 impl Device {
@@ -78,6 +76,7 @@ impl Device {
     /// long as the device lives.
     pub fn new(device: GpuDevice) -> Self {
         Self {
+            queue: device.queue(),
             device,
             lost: Rc::default(),
         }
@@ -93,15 +92,27 @@ impl Device {
     }
 
     pub fn allocate(&self, info: &GpuBufferDescriptor) -> Result<Buffer, JsValue> {
-        Ok(self.import(self.device.create_buffer(info)?))
+        Ok(Buffer(self.device.create_buffer(info)?))
     }
 
-    /// WebGPU validates the owner of external handles when creating the group.
-    pub fn import(&self, native: GpuBuffer) -> Buffer {
-        Buffer {
-            device: self.device.clone(),
-            native,
-        }
+    /// Takes effect after the work submitted so far. The buffer needs `COPY_DST` usage, and the
+    /// offset and length multiples of four.
+    pub fn write(&self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<(), JsValue> {
+        let queue = &self.queue;
+        queue.write_buffer_with_f64_and_u8_slice(&to.0, offset as f64, bytes)
+    }
+
+    /// Reserve immutable bind groups before recording. Use uniform slots for scalars.
+    pub fn group(&self, pipeline: &Pipeline, buffers: &[View<'_, Buffer>]) -> Group {
+        let entry = |(binding, v): (usize, &View<'_, Buffer>)| {
+            let resource = GpuBufferBinding::new(v.buffer.native());
+            resource.set_offset_f64(v.offset as f64);
+            resource.set_size_f64(v.size as f64);
+            GpuBindGroupEntry::new_with_gpu_buffer_binding(binding as u32, &resource)
+        };
+        let entries: Vec<_> = buffers.iter().enumerate().map(entry).collect();
+        let info = GpuBindGroupDescriptor::new(&entries, &pipeline.get_bind_group_layout(0));
+        self.device.create_bind_group(&info)
     }
 
     /// Leave `info` unchanged until this ends, because a retry reads it again.
@@ -109,10 +120,7 @@ impl Device {
         let info = info.clone();
         let compiling =
             self.compile(move |d| d.create_compute_pipeline_async(&info).unchecked_into());
-        Ok(Pipeline {
-            device: self.device.clone(),
-            native: compiling.ready().await?.unchecked_into(),
-        })
+        Ok(compiling.ready().await?.unchecked_into())
     }
 
     /// Start compiling a pipeline now. `start` runs again if another shader's crash took it down.
@@ -146,9 +154,6 @@ impl Device {
         let to = Rc::new(OnceCell::new());
         let staging = to.clone();
         let copied = self.submit(move || {
-            if from.buffer.device != self.device {
-                return Err("foreign buffer".into());
-            }
             let (offset, size) = (from.offset as f64, from.size as f64);
             let info = GpuBufferDescriptor::new_with_f64(size, MAP_READ | COPY_DST);
             let to = self.device.create_buffer(&info)?;
@@ -187,10 +192,9 @@ impl Device {
         ] {
             d.push_error_scope(filter);
         }
-        let queue = d.queue();
         let recorded = record().map(|cmd| {
-            queue.submit(&[cmd]);
-            queue.on_submitted_work_done()
+            self.queue.submit(&[cmd]);
+            self.queue.on_submitted_work_done()
         });
         let errors = [
             d.pop_error_scope(),
@@ -230,51 +234,28 @@ impl Compiling {
     }
 }
 
-impl Pipeline {
-    /// Reserve immutable bind groups before recording. Use uniform slots for scalars.
-    pub fn group(&self, buffers: &[View<'_, Buffer>]) -> Result<Group, JsValue> {
-        let mut entries = Vec::with_capacity(buffers.len());
-        for (binding, v) in buffers.iter().enumerate() {
-            if v.buffer.device != self.device {
-                return Err("foreign buffer".into());
-            }
-            let resource = GpuBufferBinding::new(v.buffer.native());
-            resource.set_offset_f64(v.offset as f64);
-            resource.set_size_f64(v.size as f64);
-            entries.push(GpuBindGroupEntry::new_with_gpu_buffer_binding(
-                binding as u32,
-                &resource,
-            ));
-        }
-        let info = GpuBindGroupDescriptor::new(&entries, &self.native.get_bind_group_layout(0));
-        let native = self.device.create_bind_group(&info);
-        Ok(Group {
-            device: self.device.clone(),
-            native,
-        })
-    }
-
-    pub fn dispatch(
-        &self,
-        pass: &GpuComputePassEncoder,
-        group: &Group,
-        offsets: &[u32],
-        [x, y, z]: [u32; 3],
-    ) -> Result<(), JsValue> {
-        if self.device != group.device {
-            return Err("foreign bind group".into());
-        }
-        pass.set_pipeline(&self.native);
+/// Record one dispatch. `offsets` move the group's dynamic bindings.
+pub fn dispatch(
+    pass: &GpuComputePassEncoder,
+    pipeline: &Pipeline,
+    group: Option<&Group>,
+    offsets: &[u32],
+    [x, y, z]: [u32; 3],
+) -> Result<(), JsValue> {
+    pass.set_pipeline(pipeline);
+    if offsets.is_empty() {
+        pass.set_bind_group(0, group);
+    } else {
         pass.set_bind_group_with_u32_slice_and_u32_and_dynamic_offsets_data_length(
             0,
-            Some(&group.native),
+            group,
             offsets,
             0,
             offsets.len() as u32,
         )?;
-        pass.dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(x, y, z);
-        Ok(())
     }
+    pass.dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(x, y, z);
+    Ok(())
 }
 
 // The browser has one shader compiler for all its devices, so they share these. Another WebAssembly

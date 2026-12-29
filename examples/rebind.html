@@ -146,6 +146,11 @@ async function test() {
     }
     await d.queue.onSubmittedWorkDone();
     if (escaped.length) throw Error(`uncaptured: ${escaped}`);
+    const other = await setup(borrow(await (await navigator.gpu.requestAdapter()).requestDevice()));
+    const [x, y] = other.banks.map(b => b.y);
+    await kernels.consume(kernels.bank(x, y, banks[0].y, scalar), 0, 129).then(
+        () => { throw Error("another device's buffer accepted"); },
+        e => { if (!(e instanceof GPUValidationError)) throw e; });
     const encoder = d.createCommandEncoder();
     d.destroy();
     const reason = await d.lost;
