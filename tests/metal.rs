@@ -48,15 +48,22 @@ fn words(b: &Buffer) -> Vec<u32> {
 }
 
 /// x = x * by + add, for the first `n` words. The order of two steps changes the result.
-unsafe fn step(c: &Command, p: &Pipeline, x: &Buffer, n: usize, by: u32, add: u32) {
+unsafe fn step(
+    c: &Command,
+    p: &Pipeline,
+    x: &Buffer,
+    n: usize,
+    [by, add]: [u32; 2],
+) -> Result<(), Error> {
     let enc = c.computeCommandEncoder().unwrap();
     let k: Vec<u8> = [by, add].iter().flat_map(|w| w.to_ne_bytes()).collect();
     let args = [
         Arg::Buffer(x.view(0, n as u64 * 4, 4).unwrap()),
         Arg::Bytes(&k),
     ];
-    unsafe { dispatch(&enc, p, &args, Grid::Threads(size(n)), size(1)).unwrap() };
+    let done = unsafe { dispatch(&enc, p, &args, Grid::Threads(size(n)), size(1)) };
     enc.endEncoding();
+    done
 }
 
 #[test]
@@ -196,8 +203,7 @@ fn queue_runs_in_order_without_waiting() {
         assert_eq!(
             q.run(|c| {
                 note(c);
-                step(c, &p, &x, 3, 2, 1);
-                Ok(())
+                step(c, &p, &x, 3, [2, 1])
             })
             .unwrap(),
             1
@@ -205,8 +211,7 @@ fn queue_runs_in_order_without_waiting() {
         assert_eq!(
             q.defer(|c| {
                 note(c);
-                step(c, &p, &x, 3, 3, 0);
-                Ok(())
+                step(c, &p, &x, 3, [3, 0])
             })
             .unwrap(),
             2
@@ -214,23 +219,18 @@ fn queue_runs_in_order_without_waiting() {
         assert_eq!(
             q.defer(|c| {
                 note(c);
-                step(c, &p, &x, 3, 1, 5);
-                Ok(())
+                step(c, &p, &x, 3, [1, 5])
             })
             .unwrap(),
             3
         );
         // This submits the open command buffer, but its own is dropped with what it recorded.
-        let failed = q.run(|c| {
-            step(c, &p, &x, 4, 0, 0);
-            Err(Error::InvalidArgument)
-        });
+        let failed = q.run(|c| step(c, &p, &x, 4, [0, 0]).and(Err(Error::InvalidArgument)));
         assert!(matches!(failed, Err(Error::InvalidArgument)));
         assert_eq!(
             q.run(|c| {
                 note(c);
-                step(c, &p, &x, 3, 10, 0);
-                Ok(())
+                step(c, &p, &x, 3, [10, 0])
             })
             .unwrap(),
             4
@@ -238,13 +238,15 @@ fn queue_runs_in_order_without_waiting() {
         assert_eq!(
             q.defer(|c| {
                 note(c);
-                step(c, &p, &x, 3, 1, 1);
-                Ok(())
+                step(c, &p, &x, 3, [1, 1])
             })
             .unwrap(),
             5
         );
-        assert!(matches!(q.run(|_| unreachable!()), Err(Error::WindowFull)));
+        assert!(matches!(
+            q.run(|_| -> Result<(), Error> { unreachable!() }),
+            Err(Error::WindowFull)
+        ));
         assert_eq!((q.pending(), q.finished()), (5, 0));
         assert_eq!(commands[1], commands[2]);
         assert_ne!(commands[0], commands[1]);
@@ -281,11 +283,7 @@ fn queue_runs_in_order_without_waiting() {
         assert_eq!(allocations() - before, 0);
         assert_eq!(words(&x), [146, 201, 261, 4]);
 
-        q.defer(|c| {
-            step(c, &p, &x, 4, 0, 9);
-            Ok(())
-        })
-        .unwrap();
+        q.defer(|c| step(c, &p, &x, 4, [0, 9])).unwrap();
         drop(q);
         assert_eq!(words(&x), [9; 4]);
     });
@@ -301,28 +299,10 @@ fn a_failed_run_is_named_and_earlier_results_survive() {
         let spin = library.pipeline(&NSString::from_str("spin")).unwrap();
         let (x, y, flag) = (shared(&d, &[1; 4]), shared(&d, &[1; 4]), shared(&d, &[0]));
         let mut q = Queue::new(&d, 8).unwrap();
-        q.run(|c| {
-            step(c, &p, &x, 4, 2, 1);
-            Ok(())
-        })
-        .unwrap();
+        q.run(|c| step(c, &p, &x, 4, [2, 1])).unwrap();
         q.wait().unwrap();
-        assert_eq!(
-            q.run(|c| {
-                step(c, &p, &x, 4, 2, 1);
-                Ok(())
-            })
-            .unwrap(),
-            2
-        );
-        assert_eq!(
-            q.defer(|c| {
-                step(c, &p, &y, 4, 2, 1);
-                Ok(())
-            })
-            .unwrap(),
-            3
-        );
+        assert_eq!(q.run(|c| { step(c, &p, &x, 4, [2, 1]) }).unwrap(), 2);
+        assert_eq!(q.defer(|c| { step(c, &p, &y, 4, [2, 1]) }).unwrap(), 3);
         let hang = q.defer(|c| {
             let enc = c.computeCommandEncoder().unwrap();
             let args = [Arg::Buffer(flag.view(0, 4, 4).unwrap())];
@@ -331,14 +311,7 @@ fn a_failed_run_is_named_and_earlier_results_survive() {
             done
         });
         assert_eq!(hang.unwrap(), 4);
-        assert_eq!(
-            q.run(|c| {
-                step(c, &p, &y, 4, 2, 1);
-                Ok(())
-            })
-            .unwrap(),
-            5
-        );
+        assert_eq!(q.run(|c| { step(c, &p, &y, 4, [2, 1]) }).unwrap(), 5);
         let failure = q.wait().unwrap_err();
         println!("{failure:?}");
         // Run 3 didn't fail itself, but it shares a command buffer with run 4.

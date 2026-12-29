@@ -1,10 +1,10 @@
 use crate::{InvalidRange, View};
-use cudarc::driver::{DriverError, sys};
+pub use cudarc::driver::{DriverError, sys};
 use std::{
     ffi::{CStr, c_void},
     marker::PhantomData,
     ptr,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Debug)]
@@ -14,12 +14,8 @@ pub enum Error {
     WrongContext,
     InvalidArgument,
     Driver(DriverError),
-    /// Waiting for the stream failed, so the GPU may still be using storage that a [`scope`]
-    /// borrowed. `work` is what the scope had already returned, if that was an error too.
-    Undrained {
-        wait: DriverError,
-        work: Option<Box<Error>>,
-    },
+    /// Waiting failed, so the GPU may still be using the storage.
+    Undrained(DriverError),
 }
 
 impl From<DriverError> for Error {
@@ -69,14 +65,15 @@ unsafe impl Sync for Context {}
 
 impl Context {
     pub fn new(ordinal: i32) -> Result<Arc<Self>, Error> {
+        static PRESENT: OnceLock<bool> = OnceLock::new();
+        static MISSING: OnceLock<Option<&str>> = OnceLock::new();
         unsafe {
-            if !sys::is_culib_present() {
+            if !PRESENT.get_or_init(|| sys::is_culib_present()) {
                 return Err(Error::MissingDriver);
             }
-            for name in SYMBOLS {
-                if sys::culib().get::<*const c_void>(name).is_err() {
-                    return Err(Error::MissingSymbol(name));
-                }
+            let absent = |name: &&str| sys::culib().get::<*const c_void>(*name).is_err();
+            if let Some(name) = MISSING.get_or_init(|| SYMBOLS.into_iter().find(absent)) {
+                return Err(Error::MissingSymbol(name));
             }
             sys::cuInit(0).result()?;
             let mut device = 0;
@@ -205,10 +202,9 @@ pub unsafe fn upload(dst: View<'_, Buffer>, data: &[u8]) -> Result<(), Error> {
     unsafe {
         let copied = sys::cuMemcpyHtoD_v2(address(&dst), data.as_ptr().cast(), data.len()).result();
         // The driver may return once it has staged pageable memory, before the device has it.
-        drained(
-            copied.map_err(Error::Driver),
-            sys::cuStreamSynchronize(ptr::null_mut()).result(),
-        )
+        let waited = sys::cuStreamSynchronize(ptr::null_mut()).result();
+        waited.map_err(Error::Undrained)?;
+        Ok(copied?)
     }
 }
 
@@ -224,16 +220,6 @@ pub fn download(src: View<'_, Buffer>, out: &mut [u8]) -> Result<(), Error> {
 
 fn address(view: &View<'_, Buffer>) -> sys::CUdeviceptr {
     view.buffer.ptr + view.offset
-}
-
-fn drained<T>(work: Result<T, Error>, wait: Result<(), DriverError>) -> Result<T, Error> {
-    match wait {
-        Ok(()) => work,
-        Err(wait) => Err(Error::Undrained {
-            wait,
-            work: work.err().map(Box::new),
-        }),
-    }
 }
 
 /// Page-locked host memory, which a stream can copy into while the CPU carries on.
@@ -502,37 +488,22 @@ impl Drop for Batch<'_> {
     }
 }
 
-/// Run work on the stream, which starts at once, and wait for all of it before returning, even
-/// after an error. That includes work other libraries put on the stream inside the callback, where
-/// the stream's context is current. A failed wait returns [`Error::Undrained`].
-pub fn scope<'a>(
+/// Run work on the stream, which starts at once, and wait for all of it before returning, whatever
+/// the callback returned. That includes work other libraries put on the stream inside the callback,
+/// where the stream's context is current.
+///
+/// Returns the callback's result and the wait's. If the wait failed, the GPU may still be using the
+/// borrowed storage.
+pub fn scope<'a, T>(
     stream: &'a Stream,
-    record: impl FnOnce(&mut Batch<'a>) -> Result<(), Error>,
-) -> Result<(), Error> {
+    record: impl FnOnce(&mut Batch<'a>) -> T,
+) -> Result<(T, Result<(), DriverError>), Error> {
     let _current = stream.context.enter()?;
     let mut batch = Batch {
         stream,
         waited: false,
     };
     let work = record(&mut batch);
-    drained(work, batch.wait())
-}
-
-#[test]
-fn a_failed_wait_keeps_the_first_error() {
-    let lost = || DriverError(sys::CUresult::CUDA_ERROR_LAUNCH_FAILED);
-    assert!(drained(Ok(()), Ok(())).is_ok());
-    assert!(matches!(
-        drained::<()>(Err(Error::InvalidArgument), Ok(())),
-        Err(Error::InvalidArgument)
-    ));
-    assert!(matches!(
-        drained(Ok(()), Err(lost())),
-        Err(Error::Undrained { work: None, .. })
-    ));
-    let both = drained::<()>(Err(Error::InvalidArgument), Err(lost()));
-    let Err(Error::Undrained { work: Some(w), .. }) = both else {
-        panic!("{both:?}")
-    };
-    assert!(matches!(*w, Error::InvalidArgument));
+    let waited = batch.wait();
+    Ok((work, waited))
 }

@@ -7,7 +7,11 @@ use std::{ptr::NonNull, time::Instant};
 
 const N: usize = 400;
 fn size(width: usize) -> MTLSize {
-    MTLSize { width, height: 1, depth: 1 }
+    MTLSize {
+        width,
+        height: 1,
+        depth: 1,
+    }
 }
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
@@ -19,9 +23,16 @@ fn median(mut v: Vec<f64>) -> f64 {
 fn cost() {
     let d = MTLCreateSystemDefaultDevice().unwrap();
     println!("{:?}", device_info(&d));
-    let src = NSString::from_str("kernel void k(device uint *a [[buffer(0)]], device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], device uint *e [[buffer(3)]], constant uint4 &s [[buffer(4)]], uint i [[thread_position_in_grid]]) { a[i]=b[i]+c[i]+e[i]+s.x; }");
-    let p = Library::compile(&d, &src, &MTLCompileOptions::new()).unwrap().pipeline(&NSString::from_str("k")).unwrap();
-    let b: [Buffer; 4] = std::array::from_fn(|_| Buffer::allocate(&d, 256, MTLResourceOptions::StorageModeShared).unwrap());
+    let src = NSString::from_str(
+        "kernel void k(device uint *a [[buffer(0)]], device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], device uint *e [[buffer(3)]], constant uint4 &s [[buffer(4)]], uint i [[thread_position_in_grid]]) { a[i]=b[i]+c[i]+e[i]+s.x; }",
+    );
+    let p = Library::compile(&d, &src, &MTLCompileOptions::new())
+        .unwrap()
+        .pipeline(&NSString::from_str("k"))
+        .unwrap();
+    let b: [Buffer; 4] = std::array::from_fn(|_| {
+        Buffer::allocate(&d, 256, MTLResourceOptions::StorageModeShared).unwrap()
+    });
     let s = [1u8; 16];
     // 0: objc2 directly. 1: dispatch(). 2: dispatch() plus the per-argument owner checks it had before.
     let encode = |enc: &Encoder, kind: usize| unsafe {
@@ -43,7 +54,14 @@ fn cost() {
                 }
             }
             let v = |i: usize| Arg::Buffer(b[i].view(0, 256, 4).unwrap());
-            dispatch(enc, &p, &[v(0), v(1), v(2), v(3), Arg::Bytes(&s)], Grid::Threads(size(4)), size(4)).unwrap();
+            dispatch(
+                enc,
+                &p,
+                &[v(0), v(1), v(2), v(3), Arg::Bytes(&s)],
+                Grid::Threads(size(4)),
+                size(4),
+            )
+            .unwrap();
         }
         t.elapsed().as_nanos() as f64 / N as f64
     };
@@ -63,13 +81,21 @@ fn cost() {
         }
     }
     let [raw, new, old] = times.map(median);
-    println!("ns per dispatch, 4 buffers and 16 bytes: objc2 {raw:.1}, dispatch {new:.1}, with owner checks {old:.1}");
+    println!(
+        "ns per dispatch, 4 buffers and 16 bytes: objc2 {raw:.1}, dispatch {new:.1}, with owner checks {old:.1}"
+    );
 
     let mut queue = Queue::new(&d, 64).unwrap();
     let one = |c: &Command| unsafe {
         let enc = c.computeCommandEncoder().unwrap();
         let v = |i: usize| Arg::Buffer(b[i].view(0, 256, 4).unwrap());
-        let r = dispatch(&enc, &p, &[v(0), v(1), v(2), v(3), Arg::Bytes(&s)], Grid::Threads(size(4)), size(4));
+        let r = dispatch(
+            &enc,
+            &p,
+            &[v(0), v(1), v(2), v(3), Arg::Bytes(&s)],
+            Grid::Threads(size(4)),
+            size(4),
+        );
         enc.endEncoding();
         r
     };
@@ -91,7 +117,10 @@ fn cost() {
                 }
                 submit[0].push(t.elapsed().as_nanos() as f64 / 64.);
                 held[63].waitUntilCompleted();
-                assert!(held.iter().all(|c| c.status() == MTLCommandBufferStatus::Completed));
+                assert!(
+                    held.iter()
+                        .all(|c| c.status() == MTLCommandBufferStatus::Completed)
+                );
             } else {
                 for _ in 0..64 {
                     unsafe { queue.run(one) }.unwrap();
@@ -104,5 +133,7 @@ fn cost() {
     }
     let [a, b2] = submit.map(median);
     let [c, e] = whole.map(median);
-    println!("ns per run, 64 runs: submit objc2 {a:.0}, Queue {b2:.0}; with the wait objc2 {c:.0}, Queue {e:.0}");
+    println!(
+        "ns per run, 64 runs: submit objc2 {a:.0}, Queue {b2:.0}; with the wait objc2 {c:.0}, Queue {e:.0}"
+    );
 }

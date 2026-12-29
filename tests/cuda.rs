@@ -1,10 +1,7 @@
 #![cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
 mod common;
 use common::*;
-use cudarc::{
-    driver::sys,
-    nvrtc::{CompileOptions, compile_ptx_with_opts},
-};
+use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 use gpu_substrate::{View, cuda::*};
 use std::{ffi::CString, ptr, sync::Arc};
 
@@ -58,6 +55,12 @@ fn words(b: &Buffer, n: usize) -> Vec<u32> {
         .collect()
 }
 
+fn finish<'a>(stream: &'a Stream, record: impl FnOnce(&mut Batch<'a>) -> Result<(), Error>) {
+    let (work, waited) = scope(stream, record).unwrap();
+    work.unwrap();
+    waited.unwrap();
+}
+
 fn current() -> sys::CUcontext {
     let mut context = ptr::null_mut();
     unsafe { sys::cuCtxGetCurrent(&mut context).result().unwrap() };
@@ -107,7 +110,7 @@ fn rebind() {
             let mut live = n as u32;
             let grid = (live.div_ceil(128), 1, 1);
             let before = allocations();
-            scope(&stream, |batch| {
+            finish(&stream, |batch| {
                 batch.launch(
                     &add,
                     [
@@ -143,8 +146,7 @@ fn rebind() {
                 )
                 .result()?;
                 Ok(())
-            })
-            .unwrap();
+            });
             let count = allocations() - before;
             reference(&mut expected[bank], bank, start, n);
             for (b, want) in [y, z].into_iter().zip(&expected[bank]) {
@@ -171,7 +173,7 @@ fn stream_work_runs_in_order_and_drains() {
         let short = upload(whole(&extra, 32), &[0; 4]);
         assert!(matches!(short, Err(Error::InvalidArgument)));
         let before = allocations();
-        scope(&stream, |batch| {
+        finish(&stream, |batch| {
             assert_eq!(current(), ctx.native());
             batch.fill(whole(&x, 32), 3)?;
             batch.fill(whole(&y, 32), 0xffff_ffff)?;
@@ -183,8 +185,7 @@ fn stream_work_runs_in_order_and_drains() {
             batch.launch(&step, args, one, block, 0)?;
             batch.copy(x.view(4, 24, 4).unwrap(), y.view(8, 24, 4).unwrap())?;
             batch.read(y.view(8, 8, 4).unwrap(), &mut status)
-        })
-        .unwrap();
+        });
         assert_eq!(allocations() - before, 0);
         assert!(current().is_null());
         assert_eq!(status.bytes(), bytes(&[15, 16]));
@@ -192,10 +193,10 @@ fn stream_work_runs_in_order_and_drains() {
         assert_eq!(words(&y, 8), [!0, !0, 15, 16, 17, 18, 19, 3]);
 
         let early = scope(&stream, |batch| {
-            batch.fill(whole(&x, 32), 8)?;
-            Err(Error::InvalidArgument)
+            batch.fill(whole(&x, 32), 8).unwrap();
+            Err::<(), _>("the caller's own error")
         });
-        assert!(matches!(early, Err(Error::InvalidArgument)));
+        assert_eq!(early.unwrap(), (Err("the caller's own error"), Ok(())));
         assert_eq!(
             sys::cuStreamQuery(stream.native()),
             sys::CUresult::CUDA_SUCCESS
@@ -205,7 +206,7 @@ fn stream_work_runs_in_order_and_drains() {
     }
     std::thread::scope(|s| {
         let x = &x;
-        s.spawn(move || scope(&stream, |b| unsafe { b.fill(whole(x, 32), 5) }).unwrap());
+        s.spawn(move || finish(&stream, |b| unsafe { b.fill(whole(x, 32), 5) }));
     });
     assert_eq!(words(&x, 8), [5; 8]);
 }
@@ -216,20 +217,13 @@ fn a_kernel_fault_is_reported() {
     let ctx = Context::new(0).unwrap();
     let stream = Stream::new(&ctx).unwrap();
     let step = module(&ctx).pipeline(c"step").unwrap();
-    let fault = |last: Result<(), Error>| {
-        scope(&stream, |batch| {
-            let args = [Arg::Null, Arg::Null, Arg::Bytes(&[8, 0, 0, 0])];
-            unsafe { batch.launch(&step, args, (1, 1, 1), (8, 1, 1), 0)? };
-            last
-        })
-    };
-    let failure = fault(Err(Error::InvalidArgument)).unwrap_err();
-    println!("{failure:?}");
-    let Error::Undrained {
-        work: Some(work), ..
-    } = failure
-    else {
-        panic!("{failure:?}")
-    };
-    assert!(matches!(*work, Error::InvalidArgument));
+    let (work, waited) = scope(&stream, |batch| {
+        let args = [Arg::Null, Arg::Null, Arg::Bytes(&[8, 0, 0, 0])];
+        unsafe { batch.launch(&step, args, (1, 1, 1), (8, 1, 1), 0).unwrap() };
+        "still returned"
+    })
+    .unwrap();
+    println!("{waited:?}");
+    assert_eq!(work, "still returned");
+    assert!(waited.is_err());
 }

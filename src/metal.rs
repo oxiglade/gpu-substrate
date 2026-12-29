@@ -326,10 +326,10 @@ impl Queue {
     /// End every encoder before returning, even on an error, and don't commit the command. Until the
     /// run finishes, don't touch from the host any storage it writes or write any it reads. Metal keeps
     /// the bound resources alive.
-    pub unsafe fn run(
+    pub unsafe fn run<E: From<Error>>(
         &mut self,
-        record: impl FnOnce(&Command) -> Result<(), Error>,
-    ) -> Result<u64, Error> {
+        record: impl FnOnce(&Command) -> Result<(), E>,
+    ) -> Result<u64, E> {
         self.submit();
         self.record(None, record)?;
         self.runs.last().unwrap().commit();
@@ -341,23 +341,23 @@ impl Queue {
     /// # Safety
     /// As for [`Queue::run`]. If recording fails after another deferred run, dispatches it already
     /// encoded still execute.
-    pub unsafe fn defer(
+    pub unsafe fn defer<E: From<Error>>(
         &mut self,
-        record: impl FnOnce(&Command) -> Result<(), Error>,
-    ) -> Result<u64, Error> {
+        record: impl FnOnce(&Command) -> Result<(), E>,
+    ) -> Result<u64, E> {
         let open = self.runs.last().filter(|_| self.open).cloned();
         self.record(open, record)?;
         self.open = true;
         Ok(self.finished + self.runs.len() as u64)
     }
 
-    fn record(
+    fn record<E: From<Error>>(
         &mut self,
         open: Option<Retained<Command>>,
-        record: impl FnOnce(&Command) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+        record: impl FnOnce(&Command) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.runs.len() == self.runs.capacity() {
-            return Err(Error::WindowFull);
+            return Err(Error::WindowFull.into());
         }
         // Metal autoreleases encoders, and a Rust thread has no pool of its own.
         autoreleasepool(|_| {
