@@ -14,6 +14,25 @@
 
 On Metal, CUDA and Vulkan, put all dependent work in one `scope`, including native consumers. Nothing submits on scope exit. Leaving the scope waits for outstanding submissions, even after an early error or panic, before releasing the Rust borrows. CUDA also allows an explicit `wait` inside the scope. Metal's `shared()` takes an exclusive borrow of shared storage and never stages it. Raw commands outside these bindings remain the caller's responsibility. In the browser, await completion before reusing storage. WebGPU retains submitted resources and reports validation, memory, internal and device loss errors through the future.
 
+## Save compiled shaders
+
+The `store` feature keeps compiled shaders and kernels on disk, so that a program doesn't compile them again the next time it starts. It works on Linux and doesn't touch the GPU: the caller decides what to save and what identifies it.
+
+```rust
+let store = Store::open("my-library/kernels-v1")?;
+let key = Key::new(&[source, options, compiler_version, device]);
+let kernel = match store.read(&key) {
+    Some(kernel) => kernel,
+    None => {
+        let kernel = compile()?;
+        let _ = store.write(&key, &kernel);
+        kernel
+    }
+};
+```
+
+Put everything that affects the compiled code in the key, including the device and the driver. `read` returns `None` for a file that is missing, damaged or could have been written by another user, and the next `write` replaces it. Each entry is its own file of up to 16 MiB. Opening a directory that holds more than 256 MiB deletes the entries that have gone unused the longest.
+
 ## Run the handoff checks
 
 The tests compare both buffers bit for bit after the consumer, including guards and the inactive tail. They use independent FP32 kernels, width 129 and 1, 3, then 1 rows. They do not run Tensil or oxyrhi.

@@ -7,6 +7,8 @@ pub use portable::*;
 pub mod cuda;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub mod metal;
+#[cfg(all(feature = "store", target_os = "linux"))]
+pub mod store;
 #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
 pub mod vulkan;
 #[cfg(all(feature = "webgpu", target_arch = "wasm32"))]
