@@ -16,6 +16,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --features store
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --features cuda --test cuda a_missing_driver -- --ignored
       - name: Run Vulkan on Mesa
         run: |
           sudo apt-get update
