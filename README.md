@@ -7,7 +7,7 @@
 | `metal` | MSL and `MTLCompileOptions` as a `Library`, then one pipeline for each entry point | Pass buffers, inline bytes and skipped slots in order on a compute encoder, with threadgroup memory in its own slots. `dispatch` takes exact threads or whole threadgroups. `Queue` submits runs without waiting. |
 | `cuda` | PTX as a `Module` on a `Context`, then one pipeline for each entry point | `launch` submits immediately to the `Stream` with explicit grid, block and shared memory sizes. Pass device ranges, null pointers and scalar bytes in parameter order. `copy`, `fill` and `read` join the same stream. |
 | `vulkan` | Native compute descriptor, layout and optional cache | Reserve a separate set 0 per outstanding dispatch. `dispatch` updates consecutive storage bindings and pushes bytes at offset zero. `submit` ends the command buffer and submits it with your fence. |
-| `webgpu` | Browser compute descriptor, then one immutable group per buffer combination | Select a group and dynamic offsets on an open pass. Use a reserved uniform slot for scalars. `Device::run` records one pass, submits it and returns a completion future. `Device::submit` does the same with your encoder. `Device::write` and `Device::read` copy bytes in and out. `Device::compile` compiles any pipeline in the background and tries again if another shader crashed the browser's compiler, and `prepare` uses it. |
+| `webgpu` | Browser compute descriptor, then one immutable group per buffer combination | Select a group and dynamic offsets on an open pass. Use a reserved uniform slot for scalars. `Device::run` records one pass, submits it and returns a completion future. `Device::submit` does the same with your encoder. `Device::write` and `Device::read` copy bytes in and out. `Device::compile` compiles any pipeline in the background and tries again if another shader crashed the browser's compiler, and `prepare` uses it. `Timer` measures passes on a device with the `timestamp-query` feature. |
 | `wgpu` | `Gpu::prepare` binds WGSL and a fixed group | The original `Gpu`, `Dispatch` and `wgpu` exports remain available with this feature. `encode` opens its own pass. |
 
 `Buffer::view(offset, size, alignment)` checks a nonempty byte range against capacity and checks the starting offset. Supply the alignment required by the device and shader. Metal and CUDA pass addresses, so the kernel must respect the declared extent. The caller also makes sure that everything in a dispatch belongs to one device, and owns alias checks, barriers and synchronization with other queues. An unsafe import requires the true device, extent and backing lifetime. Never free, remap or overwrite an imported allocation while the GPU uses it.
@@ -30,6 +30,12 @@ if let Err(failure) = queue.wait() {
 The callback gets the native command buffer, so it can create its own encoders, signal an event or pass the command to Objective-C. The borrow checker can't see unfinished runs, so don't read or write their storage from the host until `wait` returns. Runs that share a command buffer fail together, and `Failure` names the first. When the window is full, `run` and `defer` return `Error::WindowFull` and the caller decides when to wait.
 
 On CUDA, `Context::new` returns an error if there is no driver, and every call restores the thread's previous context. `Context::enter` does the same around calls to other libraries, such as cuBLAS.
+
+## Test and time in a browser
+
+`browser/test.mjs` opens pages in Chrome on its software graphics driver, collects the errors that no error scope caught, and checks that the browser frees a closed page. It needs `playwright-core`, installed where you run the test. `browser/bench.mjs` needs only Node. It serves a folder, opens it in any browser and returns the JSON the page posts back. `browser/webkit.m` opens Safari's engine for it.
+
+A crate that depends on this one already has these files, at the revision it pins. `cargo metadata` prints the path.
 
 ## What hasn't been tested
 

@@ -1,18 +1,9 @@
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright-core';
+import { errors, freed, launch, open } from '../browser/test.mjs';
 
-const browser = await chromium.launch({
-    channel: 'chrome',
-    args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--use-angle=vulkan'],
-});
+const browser = await launch();
 try {
-    const page = await browser.newPage();
-    page.on('pageerror', console.error);
-    await page.route('https://gpu.test/*', route => {
-        const path = new URL(route.request().url()).pathname;
-        return route.fulfill({path: `target/browser${path}`});
-    });
-    await page.goto('https://gpu.test/rebind.html');
+    const page = await open(browser, '/rebind.html', path => `target/browser${path}`);
     await page.waitForFunction(() => document.querySelector('#result').textContent !== 'Running');
     const result = await page.locator('#result').textContent();
     console.log(result);
@@ -30,13 +21,14 @@ try {
         frame.remove();
         return right;
     }));
-    const session = await page.context().newCDPSession(page);
-    let kept = true;
-    for (let i = 0; i < 20 && kept; i++) {
-        await session.send('HeapProfiler.collectGarbage');
-        kept = await page.evaluate(() => window.visited.deref() !== undefined);
-    }
-    assert(!kept, 'the closed page is still in memory');
+    assert(await freed(page, 'visited'), 'the closed page is still in memory');
+
+    // An error that no scope catches fails a test.
+    const other = await open(browser, '/');
+    await other.evaluate(async () => { window.device = await (await navigator.gpu.requestAdapter()).requestDevice(); });
+    assert.deepEqual(await errors(other), []);
+    await other.evaluate(() => { device.createBuffer({size: 4, usage: 0}); });
+    assert.equal((await errors(other)).length, 1);
 } finally {
     await browser.close();
 }
