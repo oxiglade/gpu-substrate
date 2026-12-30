@@ -127,6 +127,8 @@ async function test() {
         if (bad !== -1) throw Error(`n=${n}, wrong word ${bad}`);
     }
     await retries();
+    const times = await kernels.times(banks[0].args);
+    if (times.length !== 8 || !times[0] || times.some((t,i) => t < times[i-1])) throw Error(`wrong times: ${times}`);
     // Reads and runs take effect in the order of the calls, whichever is awaited first.
     live[0] = 129;
     d.queue.writeBuffer(scalar, 0, live);
@@ -160,7 +162,7 @@ async function test() {
     } catch (e) {
         if (e !== reason) throw e;
     }
-    return `PASS ${adapter.info.architecture}: 3840 words, requested limit and feature granted, crashed neighbour retried, misaligned ranges rejected, device loss reported`;
+    return `PASS ${adapter.info.architecture}: 3840 words, requested limit and feature granted, crashed neighbour retried, misaligned ranges rejected, passes timed, device loss reported`;
 }
 if (location.hash !== '#frame') test().then(text => result.textContent = text, e => result.textContent = `FAIL ${e.message ?? e}`);
 </script>

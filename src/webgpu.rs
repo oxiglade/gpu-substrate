@@ -6,12 +6,14 @@ use std::{
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{
-    js_sys::{Object, Promise, Reflect, Uint8Array, global},
+    js_sys::{BigUint64Array, Object, Promise, Reflect, Uint8Array, global},
     *,
 };
 
 const MAP_READ: u32 = 1;
+const COPY_SRC: u32 = 4;
 const COPY_DST: u32 = 8;
+const QUERY_RESOLVE: u32 = 512;
 
 pub type Pipeline = GpuComputePipeline;
 pub type Group = GpuBindGroup;
@@ -214,6 +216,94 @@ impl Device {
             }
             Ok(())
         }
+    }
+}
+
+/// Times passes on a device that has the `timestamp-query` feature.
+pub struct Timer {
+    queries: GpuQuerySet,
+    resolved: GpuBuffer,
+    readable: GpuBuffer,
+    /// Whether `readable` still waits for earlier work.
+    reading: Rc<Cell<bool>>,
+    capacity: u32,
+    /// How many passes have been timed since `start`, or none if they aren't timed.
+    timed: Cell<Option<u32>>,
+}
+
+impl Timer {
+    pub fn new(device: &Device, capacity: u32) -> Result<Self, JsValue> {
+        let (device, count) = (device.native(), 2 * capacity);
+        let buffer = |usage| device.create_buffer(&GpuBufferDescriptor::new(8 * count, usage));
+        let info = GpuQuerySetDescriptor::new(count, GpuQueryType::Timestamp);
+        Ok(Self {
+            queries: device.create_query_set(&info)?,
+            resolved: buffer(QUERY_RESOLVE | COPY_SRC)?,
+            readable: buffer(MAP_READ | COPY_DST)?,
+            reading: Rc::default(),
+            capacity,
+            timed: Cell::default(),
+        })
+    }
+
+    /// Time the passes from here to `resolve`, unless earlier times are still being read.
+    pub fn start(&self) {
+        self.timed.set((!self.reading.get()).then_some(0));
+    }
+
+    /// What the next pass writes, up to `capacity` passes. A compute pass takes the same dictionary.
+    pub fn pass(&self) -> Option<GpuRenderPassTimestampWrites> {
+        let timed = self.timed.get().filter(|&n| n < self.capacity)?;
+        let writes = GpuRenderPassTimestampWrites::new(&self.queries);
+        writes.set_beginning_of_pass_write_index(2 * timed);
+        writes.set_end_of_pass_write_index(2 * timed + 1);
+        self.timed.set(Some(timed + 1));
+        Some(writes)
+    }
+
+    /// Record this after the last pass. Submit it, then call `read`.
+    pub fn resolve(&self, encoder: &GpuCommandEncoder) -> Result<(), JsValue> {
+        let Some(timed) = self.timed.get().filter(|&n| n > 0) else {
+            return Ok(());
+        };
+        let (from, to, size) = (&self.resolved, &self.readable, 16 * timed);
+        encoder.resolve_query_set_with_u32(&self.queries, 0, 2 * timed, from, 0);
+        // Only Chrome has the form without offsets.
+        encoder.copy_buffer_to_buffer_with_u32_and_u32_and_u32(from, 0, to, 0, size)
+    }
+
+    /// When each pass started and ended, in nanoseconds, or nothing if the device is gone. They are
+    /// wrong if the submission failed. No other work is timed until this future ends or is dropped.
+    pub fn read(&self) -> Option<impl Future<Output = Option<Vec<u64>>> + use<>> {
+        let timed = self.timed.take().filter(|&n| n > 0)?;
+        self.reading.set(true);
+        let mapped = JsFuture::from(self.readable.map_async(MAP_READ));
+        let reading = Reading(self.readable.clone(), self.reading.clone());
+        Some(async move {
+            mapped.await.ok()?;
+            let buffer = &reading.0;
+            let times = buffer
+                .get_mapped_range_with_u32_and_u32(0, 16 * timed)
+                .ok()?;
+            Some(BigUint64Array::new(&times).to_vec())
+        })
+    }
+}
+
+struct Reading(GpuBuffer, Rc<Cell<bool>>);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.unmap();
+        self.1.set(false);
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.queries.destroy();
+        self.resolved.destroy();
+        self.readable.destroy();
     }
 }
 

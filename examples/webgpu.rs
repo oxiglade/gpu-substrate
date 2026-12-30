@@ -114,6 +114,44 @@ impl Kernels {
         self.gpu.read(z.view(0, size.into(), 1).unwrap()).await
     }
 
+    /// Time three passes with room for two, before and after the first times are read and the next
+    /// are dropped. Passes that run during a read aren't timed.
+    pub async fn times(&self, bank: &Bank) -> Result<Vec<u64>, JsValue> {
+        let timer = &Timer::new(&self.gpu, 2)?;
+        let batch = || {
+            let run = self.gpu.submit(|| {
+                let encoder = self.gpu.native().create_command_encoder();
+                timer.start();
+                for _ in 0..3 {
+                    let info = GpuComputePassDescriptor::new();
+                    if let Some(times) = timer.pass() {
+                        info.set_timestamp_writes(times.unchecked_ref());
+                    }
+                    let pass = encoder.begin_compute_pass_with_descriptor(&info);
+                    let group = Some(&bank.producer);
+                    dispatch(&pass, &self.add, group, &[0, 0], [1, 1, 1])?;
+                    pass.end();
+                }
+                timer.resolve(&encoder)?;
+                Ok(encoder.finish())
+            });
+            (run, timer.read())
+        };
+        let ((first, times), (second, none)) = (batch(), batch());
+        if none.is_some() {
+            return Err("timed passes during a read".into());
+        }
+        first.await?;
+        second.await?;
+        let before = times.ok_or("not timed")?.await.ok_or("no times")?;
+        let (dropped, _) = batch();
+        dropped.await?;
+        let (third, times) = batch();
+        third.await?;
+        let after = times.ok_or("not timed again")?.await.ok_or("no times")?;
+        Ok([before, after].concat())
+    }
+
     pub async fn run(
         &self,
         bank: &Bank,

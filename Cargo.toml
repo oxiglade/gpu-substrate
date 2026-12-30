@@ -38,8 +38,9 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 web-sys = { version = "0.3", optional = true, features = [
     "Gpu", "GpuAdapter", "GpuBindGroup", "GpuBindGroupDescriptor", "GpuBindGroupEntry", "GpuBindGroupLayout",
     "GpuBuffer", "GpuBufferBinding", "GpuBufferDescriptor", "GpuCommandBuffer", "GpuCommandEncoder",
-    "GpuComputePassEncoder", "GpuComputePipeline", "GpuComputePipelineDescriptor",
-    "GpuDevice", "GpuDeviceDescriptor", "GpuDeviceLostInfo", "GpuError", "GpuErrorFilter", "GpuQueue", "GpuSupportedFeatures", "Window",
+    "GpuComputePassDescriptor", "GpuComputePassEncoder", "GpuComputePassTimestampWrites", "GpuComputePipeline", "GpuComputePipelineDescriptor",
+    "GpuDevice", "GpuDeviceDescriptor", "GpuDeviceLostInfo", "GpuError", "GpuErrorFilter", "GpuQuerySet",
+    "GpuQuerySetDescriptor", "GpuQueryType", "GpuQueue", "GpuRenderPassTimestampWrites", "GpuSupportedFeatures", "Window",
 ] }
 
 [[example]]
